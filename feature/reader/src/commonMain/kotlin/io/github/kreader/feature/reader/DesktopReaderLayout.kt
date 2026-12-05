@@ -45,16 +45,13 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.NavigateBefore
 import androidx.compose.material.icons.automirrored.rounded.NavigateNext
-import androidx.compose.material.icons.automirrored.rounded.Notes
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FormatSize
-import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -83,6 +80,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -131,28 +129,24 @@ enum class DesktopSidebarTab {
 fun DesktopReaderLayout(
     state: ReaderUiState,
     seriesTitle: String? = null,
-    previousChapter: Book? = null,
-    nextChapter: Book? = null,
-    onSwitchChapter: (Book) -> Unit = {},
+    seriesChapters: List<Book> = emptyList(),
+    isSeriesSession: Boolean = false,
+    onActiveChapterChanged: (
+        finishedChapter: Book?,
+        enteredChapter: Book,
+        initialLocator: Locator,
+        progression: Float,
+        pageCount: Int
+    ) -> Unit = { _, _, _, _, _ -> },
     onBackClick: () -> Unit,
     onToggleControls: () -> Unit,
-    onPreviousPage: () -> Unit,
-    onNextPage: () -> Unit,
     onSeek: (Float) -> Unit,
-    onTocClick: () -> Unit,
-    onSettingsClick: () -> Unit,
-    onSearchClick: () -> Unit = {},
     onBookmarkToggle: () -> Unit = {},
-    onDismissNavigationDrawer: () -> Unit = {},
-    onTabSelected: (NavigationDrawerTab) -> Unit = {},
     onDeleteBookmark: (String) -> Unit = {},
     onSearchQueryChange: (String) -> Unit = {},
     onPerformSearch: ((String) -> Unit)? = null,
     onSearchResultsChange: (List<Locator>) -> Unit = {},
     onIsSearchingChange: (Boolean) -> Unit = {},
-    onDismissSearch: () -> Unit = {},
-    onDismissToc: () -> Unit = {},
-    onDismissSettings: () -> Unit = {},
     onThemeChange: (ReaderTheme) -> Unit = {},
     onTypographyChange: (ReaderTypography) -> Unit = {},
     onScrollModeChange: (Boolean) -> Unit = {},
@@ -171,7 +165,6 @@ fun DesktopReaderLayout(
     onCbzMetadataLoaded: (pageCount: Int, isMangaRtl: Boolean?, detectedMode: CbzReadingMode?) -> Unit = { _, _, _ -> },
     onCbzReadingModeChange: (CbzReadingMode) -> Unit = {},
     onCbzImageFitChange: (CbzImageFit) -> Unit = {},
-    onExportMarkdown: (suspend () -> String?)? = null,
     modifier: Modifier = Modifier
 ) {
     val epubController = rememberEpubNavigatorController()
@@ -195,17 +188,26 @@ fun DesktopReaderLayout(
         ThemeMode.CUSTOM -> parseHexToComposeColor(state.theme.backgroundColorHex, Color.White)
     }
 
-    var liveProgression: Float by remember(state.book?.id) {
+    val sessionKey = state.book?.let { b ->
+        if (isSeriesSession) (b.cbzSeriesFolder ?: b.id) else b.id
+    }
+    var liveProgression: Float by remember(sessionKey) {
         mutableFloatStateOf(state.totalProgression.takeIf { it > 0f } ?: (state.book?.totalProgression ?: 0f))
     }
-    var liveLocator: Locator? by remember(state.book?.id) {
+    var liveLocator: Locator? by remember(sessionKey) {
         mutableStateOf(state.currentLocator ?: state.book?.lastLocator)
     }
+    var totalPageCount by remember(sessionKey) {
+        mutableIntStateOf(state.totalPageCount)
+    }
 
-    LaunchedEffect(state.totalProgression, state.currentLocator) {
+    LaunchedEffect(state.book?.id, state.totalProgression, state.currentLocator, state.totalPageCount) {
         liveProgression = state.totalProgression
         if (state.currentLocator != null) {
             liveLocator = state.currentLocator
+        }
+        if (state.totalPageCount > 0) {
+            totalPageCount = state.totalPageCount
         }
     }
 
@@ -284,9 +286,14 @@ fun DesktopReaderLayout(
                 } else {
                     state.book?.title ?: "Reading"
                 }
+                val cbzPageText = if (isCbzBook && totalPageCount > 0) {
+                    val pos = liveLocator?.locations?.position
+                        ?: ((liveProgression * totalPageCount).toInt() + 1).coerceIn(1, totalPageCount)
+                    "$pos / $totalPageCount"
+                } else null
                 DesktopReaderHeader(
                     bookTitle = headerTitle,
-                    currentChapterTitle = state.tocItems.find {
+                    currentChapterTitle = cbzPageText ?: state.tocItems.find {
                         val currHref = liveLocator?.href?.substringBefore('#')
                         currHref != null && it.locator.href.substringBefore('#') == currHref
                     }?.title ?: liveLocator?.title,
@@ -360,23 +367,34 @@ fun DesktopReaderLayout(
                     ) {
                         if (book != null) {
                             if (book.format == BookFormat.CBZ) {
+                                val initialCbzLoc = remember(sessionKey, book.id) {
+                                    if (book.id == state.book?.id) {
+                                        state.currentLocator ?: book.lastLocator
+                                    } else {
+                                        book.lastLocator
+                                    }
+                                }
                                 CbzNavigatorHost(
                                     book = book,
-                                    initialLocator = liveLocator ?: book.lastLocator,
+                                    seriesChapters = seriesChapters,
+                                    isSeriesSession = isSeriesSession,
+                                    initialLocator = initialCbzLoc,
                                     readingMode = state.cbzReadingMode,
                                     imageFit = state.cbzImageFit,
                                     controller = epubController,
-                                    previousChapterTitle = previousChapter?.title,
-                                    nextChapterTitle = nextChapter?.title,
-                                    onGoToPreviousChapter = previousChapter?.let { ch -> { onSwitchChapter(ch) } },
-                                    onGoToNextChapter = nextChapter?.let { ch -> { onSwitchChapter(ch) } },
+                                    onActiveChapterChanged = { finished, entered, loc, prog, count ->
+                                        liveProgression = prog
+                                        liveLocator = loc
+                                        totalPageCount = count
+                                        onActiveChapterChanged(finished, entered, loc, prog, count)
+                                    },
                                     onProgressChanged = { prog, loc ->
                                         liveProgression = prog
                                         liveLocator = loc
                                         onProgressChanged(prog, loc)
                                     },
                                     onTableOfContentsLoaded = onTableOfContentsLoaded,
-                                    onPageCountLoaded = {},
+                                    onPageCountLoaded = { count -> totalPageCount = count },
                                     onCbzMetadataLoaded = onCbzMetadataLoaded,
                                     onTap = onToggleControls,
                                     modifier = Modifier.fillMaxSize()
@@ -427,10 +445,7 @@ fun DesktopReaderLayout(
                 // 3. Desktop Bottom Status & Scrub Bar
                 DesktopReaderBottomBar(
                     progression = liveProgression,
-                    chapterTitle = state.tocItems.find {
-                        val currHref = liveLocator?.href?.substringBefore('#')
-                        currHref != null && it.locator.href.substringBefore('#') == currHref
-                    }?.title ?: liveLocator?.title,
+                    pageText = cbzPageText,
                     isRtl = state.isRtl,
                     onSeek = { target ->
                         liveProgression = target
@@ -1177,7 +1192,7 @@ private fun DesktopAppearancePopover(
 @Composable
 private fun DesktopReaderBottomBar(
     progression: Float,
-    chapterTitle: String?,
+    pageText: String? = null,
     isRtl: Boolean,
     onSeek: (Float) -> Unit,
     onPreviousPage: () -> Unit,
@@ -1188,13 +1203,17 @@ private fun DesktopReaderBottomBar(
 
     val currentDisplayProg = if (isDragging) sliderValue else progression
     val pct = (currentDisplayProg * 100).toInt()
-    val remainingPct = (1f - currentDisplayProg).coerceIn(0f, 1f)
-    val remainingMinutes = (remainingPct * 240).toInt()
-    val timeText = when {
-        remainingPct <= 0.005f -> "Finished"
-        remainingMinutes < 1 -> "< 1 min left"
-        remainingMinutes < 60 -> "~$remainingMinutes min left"
-        else -> "~${remainingMinutes / 60} hr ${remainingMinutes % 60} min left"
+    val statusSuffix = if (!pageText.isNullOrBlank()) {
+        pageText
+    } else {
+        val remainingPct = (1f - currentDisplayProg).coerceIn(0f, 1f)
+        val remainingMinutes = (remainingPct * 240).toInt()
+        when {
+            remainingPct <= 0.005f -> "Finished"
+            remainingMinutes < 1 -> "< 1 min left"
+            remainingMinutes < 60 -> "~$remainingMinutes min left"
+            else -> "~${remainingMinutes / 60} hr ${remainingMinutes % 60} min left"
+        }
     }
 
     Surface(
@@ -1246,7 +1265,7 @@ private fun DesktopReaderBottomBar(
                 Spacer(modifier = Modifier.width(16.dp))
 
                 Text(
-                    text = "$pct% • $timeText",
+                    text = "$pct% • $statusSuffix",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

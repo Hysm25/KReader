@@ -18,6 +18,7 @@ Provides the library user interface, book discovery, Obsidian vault folder onboa
 ## Invariants
 - `[LibraryViewModel.kt:extractionSemaphore]`: Concurrent background metadata and cover extraction is bounded by a `Semaphore(3)` to prevent thermal throttling and memory spikes on mobile devices.
 - `[LibraryViewModel.kt:extractingBookIds]`: Thread-safe synchronized set prevents duplicate parallel extraction passes on the same book.
+- `[LibraryViewModel.kt:observeBooks]`: Caches `latestAllItems` across search/filter/sort updates to avoid redundant series grouping on every keystroke, and skips redundant CBZ metadata extraction on cold start when `coverPath` and `pageCount` are already cached.
 - `[LibraryState.kt:LibraryUiState]`: Filtered books list is automatically updated whenever the underlying book set, search query, filter type, or sort order changes.
 
 ## Side Effects

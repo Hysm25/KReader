@@ -45,14 +45,19 @@ fun cbzInitialPageIndex(initialLocator: Locator?, totalPages: Int): Int {
 @Composable
 expect fun CbzNavigatorHost(
     book: Book,
+    seriesChapters: List<Book> = listOf(book),
+    isSeriesSession: Boolean = false,
     initialLocator: Locator?,
     readingMode: CbzReadingMode,
     imageFit: CbzImageFit,
     controller: EpubNavigatorController,
-    previousChapterTitle: String? = null,
-    nextChapterTitle: String? = null,
-    onGoToPreviousChapter: (() -> Unit)? = null,
-    onGoToNextChapter: (() -> Unit)? = null,
+    onActiveChapterChanged: (
+        finishedChapter: Book?,
+        enteredChapter: Book,
+        initialLocator: Locator,
+        progression: Float,
+        pageCount: Int
+    ) -> Unit = { _, _, _, _, _ -> },
     onProgressChanged: (progression: Float, locator: Locator) -> Unit,
     onTableOfContentsLoaded: (List<TocItem>) -> Unit,
     onPageCountLoaded: (Int) -> Unit,

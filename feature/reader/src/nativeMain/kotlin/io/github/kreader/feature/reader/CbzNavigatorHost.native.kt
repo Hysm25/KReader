@@ -19,14 +19,19 @@ import io.github.kreader.core.model.Locator
 @Composable
 actual fun CbzNavigatorHost(
     book: Book,
+    seriesChapters: List<Book>,
+    isSeriesSession: Boolean,
     initialLocator: Locator?,
     readingMode: CbzReadingMode,
     imageFit: CbzImageFit,
     controller: EpubNavigatorController,
-    previousChapterTitle: String?,
-    nextChapterTitle: String?,
-    onGoToPreviousChapter: (() -> Unit)?,
-    onGoToNextChapter: (() -> Unit)?,
+    onActiveChapterChanged: (
+        finishedChapter: Book?,
+        enteredChapter: Book,
+        initialLocator: Locator,
+        progression: Float,
+        pageCount: Int
+    ) -> Unit,
     onProgressChanged: (progression: Float, locator: Locator) -> Unit,
     onTableOfContentsLoaded: (List<TocItem>) -> Unit,
     onPageCountLoaded: (Int) -> Unit,

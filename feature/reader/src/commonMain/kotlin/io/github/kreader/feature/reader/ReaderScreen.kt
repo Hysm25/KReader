@@ -66,13 +66,17 @@ import kotlinx.coroutines.launch
 fun ReaderScreen(
     state: ReaderUiState,
     seriesTitle: String? = null,
-    previousChapter: Book? = null,
-    nextChapter: Book? = null,
-    onSwitchChapter: (Book) -> Unit = {},
+    seriesChapters: List<Book> = emptyList(),
+    isSeriesSession: Boolean = false,
+    onActiveChapterChanged: (
+        finishedChapter: Book?,
+        enteredChapter: Book,
+        initialLocator: Locator,
+        progression: Float,
+        pageCount: Int
+    ) -> Unit = { _, _, _, _, _ -> },
     onBackClick: () -> Unit,
     onToggleControls: () -> Unit,
-    onPreviousPage: () -> Unit,
-    onNextPage: () -> Unit,
     onSeek: (Float) -> Unit,
     onTocClick: () -> Unit,
     onSettingsClick: () -> Unit,
@@ -86,7 +90,6 @@ fun ReaderScreen(
     onSearchResultsChange: (List<Locator>) -> Unit = {},
     onIsSearchingChange: (Boolean) -> Unit = {},
     onDismissSearch: () -> Unit = {},
-    onDismissToc: () -> Unit = {},
     onDismissSettings: () -> Unit = {},
     onThemeChange: (ReaderTheme) -> Unit = {},
     onTypographyChange: (ReaderTypography) -> Unit = {},
@@ -115,28 +118,18 @@ fun ReaderScreen(
         DesktopReaderLayout(
             state = state,
             seriesTitle = seriesTitle,
-            previousChapter = previousChapter,
-            nextChapter = nextChapter,
-            onSwitchChapter = onSwitchChapter,
+            seriesChapters = seriesChapters,
+            isSeriesSession = isSeriesSession,
+            onActiveChapterChanged = onActiveChapterChanged,
             onBackClick = onBackClick,
             onToggleControls = onToggleControls,
-            onPreviousPage = onPreviousPage,
-            onNextPage = onNextPage,
             onSeek = onSeek,
-            onTocClick = onTocClick,
-            onSettingsClick = onSettingsClick,
-            onSearchClick = onSearchClick,
             onBookmarkToggle = onBookmarkToggle,
-            onDismissNavigationDrawer = onDismissNavigationDrawer,
-            onTabSelected = onTabSelected,
             onDeleteBookmark = onDeleteBookmark,
             onSearchQueryChange = onSearchQueryChange,
             onPerformSearch = onPerformSearch,
             onSearchResultsChange = onSearchResultsChange,
             onIsSearchingChange = onIsSearchingChange,
-            onDismissSearch = onDismissSearch,
-            onDismissToc = onDismissToc,
-            onDismissSettings = onDismissSettings,
             onThemeChange = onThemeChange,
             onTypographyChange = onTypographyChange,
             onScrollModeChange = onScrollModeChange,
@@ -155,7 +148,6 @@ fun ReaderScreen(
             onCbzMetadataLoaded = onCbzMetadataLoaded,
             onCbzReadingModeChange = onCbzReadingModeChange,
             onCbzImageFitChange = onCbzImageFitChange,
-            onExportMarkdown = onExportMarkdown,
             modifier = modifier
         )
         return
@@ -216,17 +208,20 @@ fun ReaderScreen(
     ManageOrientation(orientationLock = state.orientationLock)
 
     // Live UI progress tracking: updates synchronously on every single page turn with zero debounce
-    var liveProgression: Float by remember(state.book?.id) {
+    val sessionKey = state.book?.let { b ->
+        if (isSeriesSession) (b.cbzSeriesFolder ?: b.id) else b.id
+    }
+    var liveProgression: Float by remember(sessionKey) {
         mutableStateOf(state.totalProgression.takeIf { it > 0f } ?: (state.book?.totalProgression ?: 0f))
     }
-    var liveLocator: Locator? by remember(state.book?.id) {
+    var liveLocator: Locator? by remember(sessionKey) {
         mutableStateOf(state.currentLocator ?: state.book?.lastLocator)
     }
-    var totalPageCount by remember(state.book?.id) {
+    var totalPageCount by remember(sessionKey) {
         mutableIntStateOf(state.totalPageCount)
     }
 
-    LaunchedEffect(state.totalProgression, state.currentLocator, state.totalPageCount) {
+    LaunchedEffect(state.book?.id, state.totalProgression, state.currentLocator, state.totalPageCount) {
         liveProgression = state.totalProgression
         if (state.currentLocator != null) {
             liveLocator = state.currentLocator
@@ -262,7 +257,7 @@ fun ReaderScreen(
     }
 
     // Hardware volume button navigation (active only when enabled in preferences)
-    DisposableEffect(state.book?.id, state.isRtl, state.volumeKeyNavigation) {
+    DisposableEffect(sessionKey, state.isRtl, state.volumeKeyNavigation) {
         if (state.volumeKeyNavigation) {
             ReaderKeyEventDispatcher.onVolumeUp = {
                 epubController.goPrevious?.invoke()
@@ -355,19 +350,27 @@ fun ReaderScreen(
 
                     val isCbzBook = book.format == BookFormat.CBZ
                     if (isCbzBook) {
-                        val initialCbzLocator = remember(book.id) {
-                            liveLocator ?: book.lastLocator
+                        val initialCbzLocator = remember(sessionKey, book.id) {
+                            if (book.id == state.book?.id) {
+                                state.currentLocator ?: book.lastLocator
+                            } else {
+                                book.lastLocator
+                            }
                         }
                         CbzNavigatorHost(
                             book = book,
+                            seriesChapters = seriesChapters,
+                            isSeriesSession = isSeriesSession,
                             initialLocator = initialCbzLocator,
                             readingMode = state.cbzReadingMode,
                             imageFit = state.cbzImageFit,
                             controller = epubController,
-                            previousChapterTitle = previousChapter?.title,
-                            nextChapterTitle = nextChapter?.title,
-                            onGoToPreviousChapter = previousChapter?.let { ch -> { onSwitchChapter(ch) } },
-                            onGoToNextChapter = nextChapter?.let { ch -> { onSwitchChapter(ch) } },
+                            onActiveChapterChanged = { finished, entered, loc, prog, count ->
+                                liveProgression = prog
+                                liveLocator = loc
+                                totalPageCount = count
+                                onActiveChapterChanged(finished, entered, loc, prog, count)
+                            },
                             onProgressChanged = { prog, loc ->
                                 liveProgression = prog
                                 liveLocator = loc

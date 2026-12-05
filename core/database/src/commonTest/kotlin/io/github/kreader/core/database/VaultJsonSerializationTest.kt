@@ -156,7 +156,9 @@ class VaultJsonSerializationTest {
                     preferencesOverride = ReaderPreferencesOverride(
                         cbzReadingMode = CbzReadingMode.MANGA_RTL,
                         cbzImageFit = CbzImageFit.FIT_WIDTH
-                    )
+                    ),
+                    pageCount = 192,
+                    isManga = true
                 )
             )
         )
@@ -166,5 +168,7 @@ class VaultJsonSerializationTest {
         assertEquals(14, rec.lastLocator?.locations?.position)
         assertEquals(CbzReadingMode.MANGA_RTL, rec.preferencesOverride?.cbzReadingMode)
         assertEquals(CbzImageFit.FIT_WIDTH, rec.preferencesOverride?.cbzImageFit)
+        assertEquals(192, rec.pageCount)
+        assertEquals(true, rec.isManga)
     }
 }

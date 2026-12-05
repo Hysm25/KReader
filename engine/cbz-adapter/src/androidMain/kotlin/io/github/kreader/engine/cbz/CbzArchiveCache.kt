@@ -26,6 +26,18 @@ object CbzArchiveCache {
     private const val COPY_BUFFER_BYTES = 64 * 1024
 
     private val keyMutexes = ConcurrentHashMap<String, Mutex>()
+    private val pinnedCounts = ConcurrentHashMap<String, Int>()
+
+    fun pinArchivePath(path: String) {
+        pinnedCounts.compute(path) { _, count -> (count ?: 0) + 1 }
+    }
+
+    fun unpinArchivePath(path: String) {
+        pinnedCounts.compute(path) { _, count ->
+            val next = (count ?: 0) - 1
+            if (next <= 0) null else next
+        }
+    }
 
     suspend fun resolveArchiveFile(context: Context, source: BookSource): Result<File> =
         withContext(Dispatchers.IO) {
@@ -130,7 +142,10 @@ object CbzArchiveCache {
 
             var totalBytes = archives.sumOf { it.length() }
             while (archives.size > MAX_CACHED_ARCHIVES || totalBytes > MAX_CACHE_BYTES) {
-                val victim = archives.firstOrNull { it.absolutePath != protectedFile.absolutePath } ?: break
+                val victim = archives.firstOrNull { file ->
+                    file.absolutePath != protectedFile.absolutePath &&
+                        !pinnedCounts.containsKey(file.absolutePath)
+                } ?: break
                 val victimSize = victim.length()
                 if (victim.delete()) {
                     totalBytes -= victimSize

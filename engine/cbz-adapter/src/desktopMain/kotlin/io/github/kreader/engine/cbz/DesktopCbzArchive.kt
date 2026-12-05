@@ -25,8 +25,8 @@ class DesktopCbzArchive private constructor(
 
     suspend fun readPageBytes(pageIndex: Int): ByteArray? = withContext(Dispatchers.IO) {
         if (closed.get() || pageIndex !in pages.indices) return@withContext null
-        val entry = zipFile.getEntry(pages[pageIndex].entryName) ?: return@withContext null
         runCatching {
+            val entry = zipFile.getEntry(pages[pageIndex].entryName) ?: return@withContext null
             zipFile.getInputStream(entry).use { it.readBytes() }
         }.getOrNull()
     }
@@ -34,8 +34,8 @@ class DesktopCbzArchive private constructor(
     suspend fun extractCoverBytes(): ByteArray? = withContext(Dispatchers.IO) {
         if (closed.get()) return@withContext null
         val coverName = metadata.coverEntryName ?: return@withContext null
-        val entry = zipFile.getEntry(coverName) ?: return@withContext null
         runCatching {
+            val entry = zipFile.getEntry(coverName) ?: return@withContext null
             zipFile.getInputStream(entry).use { it.readBytes() }
         }.getOrNull()
     }
@@ -47,8 +47,9 @@ class DesktopCbzArchive private constructor(
         val sampleCount = minOf(pages.size, 6)
         val ratios = mutableListOf<Float>()
         for (i in 0 until sampleCount) {
-            val entry = zipFile.getEntry(pages[i].entryName) ?: continue
+            if (closed.get()) break
             runCatching {
+                val entry = zipFile.getEntry(pages[i].entryName) ?: return@runCatching
                 zipFile.getInputStream(entry).use { stream ->
                     ImageIO.createImageInputStream(stream)?.use { iis ->
                         val readers = ImageIO.getImageReaders(iis)

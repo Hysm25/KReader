@@ -331,6 +331,7 @@ actual fun EpubNavigatorHost(
     // 4. Observe the navigator's official current locator. It already carries the position and
     //    total progression resolved by Readium's PositionsService.
     var lastSpineHref by remember(book.id, navigator) { mutableStateOf<String?>(null) }
+    var spineOverrideJob by remember(book.id, navigator) { mutableStateOf<Job?>(null) }
     LaunchedEffect(navigator, isNavigatorReady) {
         val fragment = navigator ?: return@LaunchedEffect
         if (!isNavigatorReady) return@LaunchedEffect
@@ -341,7 +342,14 @@ actual fun EpubNavigatorHost(
             val currHref = locator.href.substringBefore('#')
             if (currHref != lastSpineHref) {
                 lastSpineHref = currHref
-                applyTypographyAndFontOverrides(fragment, currentTypography, currentCustomFonts)
+                spineOverrideJob?.cancel()
+                spineOverrideJob = scope.launch {
+                    applyTypographyAndFontOverrides(fragment, currentTypography, currentCustomFonts)
+                    delay(180)
+                    if (isNavigatorReady && fragment.isAdded && fragment.context != null) {
+                        applyTypographyAndFontOverrides(fragment, currentTypography, currentCustomFonts)
+                    }
+                }
             }
             val progression = locator.locations.totalProgression
                 ?: locator.locations.progression
@@ -463,6 +471,8 @@ actual fun EpubNavigatorHost(
                 }
 
                 onDispose {
+                    spineOverrideJob?.cancel()
+                    activeSelection = null
                     fragmentManager.unregisterFragmentLifecycleCallbacks(lifecycleCallbacks)
                     if (!fragmentActivity.isFinishing && !fragmentActivity.isDestroyed) {
                         val fragment = fragmentManager.findFragmentByTag(fragmentTag)
@@ -477,6 +487,7 @@ actual fun EpubNavigatorHost(
                     }
                     isNavigatorReady = false
                     navigator = null
+                    runCatching { pub.close() }
                 }
             }
 
@@ -823,7 +834,10 @@ private suspend fun applyTypographyAndFontOverrides(
     customFonts: List<CustomFont>
 ) {
     runCatching {
-        val js = withContext(Dispatchers.IO) {
+        val webViews = withContext(Dispatchers.Main) {
+            frag.view?.let(::findWebViews).orEmpty()
+        }
+        val (baseJs, fontScale) = withContext(Dispatchers.IO) {
             val activeCustomFonts = customFonts.filter { font ->
                 val file = File(font.path)
                 file.isFile && file.length() > 0L
@@ -861,17 +875,14 @@ private suspend fun applyTypographyAndFontOverrides(
                 """.trimIndent()
             }
 
-            val fontScale = (typography.fontSizeSp / 16.0f).coerceIn(0.5f, 3.0f)
-            val fontNormalizeJs = EpubStyleNormalizer.buildNormalizationScript(fontScale)
-
-            "$fontOverrideJs\n$typographyOverrideJs\n$fontNormalizeJs"
+            val scale = (typography.fontSizeSp / 16.0f).coerceIn(0.5f, 3.0f)
+            "$fontOverrideJs\n$typographyOverrideJs" to scale
         }
 
-        val webViews = withContext(Dispatchers.Main) {
-            frag.view?.let(::findWebViews).orEmpty()
-        }
         if (webViews.isNotEmpty()) {
-            val zoomPercent = (typography.fontSizeSp / 16.0f * 100).toInt().coerceIn(50, 300)
+            // WebSettings.textZoom scales CSS px/pt/em/rem uniformly; keep CSS scale at 1.0 to avoid double-scaling.
+            val js = "$baseJs\n${EpubStyleNormalizer.buildNormalizationScript(1.0f)}"
+            val zoomPercent = (fontScale * 100f).toInt().coerceIn(50, 300)
             withContext(Dispatchers.Main) {
                 webViews.forEach { wv ->
                     wv.evaluateJavascript(js, null)
@@ -881,6 +892,7 @@ private suspend fun applyTypographyAndFontOverrides(
                 }
             }
         } else {
+            val js = "$baseJs\n${EpubStyleNormalizer.buildNormalizationScript(fontScale)}"
             frag.evaluateJavascript(js)
         }
     }

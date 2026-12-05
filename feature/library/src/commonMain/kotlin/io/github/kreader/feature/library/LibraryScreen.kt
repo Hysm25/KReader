@@ -84,7 +84,6 @@ fun LibraryScreen(
     onBookClick: (Book) -> Unit,
     onSelectVaultFolder: (String) -> Unit = {},
     onRefreshVault: () -> Unit = {},
-    onChangeVaultFolder: () -> Unit = {},
     onOpenGlobalSettings: () -> Unit = {},
     onDeleteBook: (Book) -> Unit,
     onDeleteBooks: (List<Book>) -> Unit = { books -> books.forEach(onDeleteBook) },
@@ -115,7 +114,6 @@ fun LibraryScreen(
             onBookClick = onBookClick,
             onSelectVaultFolder = onSelectVaultFolder,
             onRefreshVault = onRefreshVault,
-            onChangeVaultFolder = onChangeVaultFolder,
             onOpenGlobalSettings = onOpenGlobalSettings,
             onDeleteBook = onDeleteBook,
             onDeleteBooks = onDeleteBooks,
@@ -395,11 +393,13 @@ fun LibraryScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            val filterOptions = listOf(
-                                BookFilter.ALL to "All",
-                                BookFilter.BOOKS to "Books",
-                                BookFilter.COMICS to "Comics"
-                            )
+                            val filterOptions = remember {
+                                listOf(
+                                    BookFilter.ALL to "All",
+                                    BookFilter.BOOKS to "Books",
+                                    BookFilter.COMICS to "Comics"
+                                )
+                            }
                             for ((filterValue, label) in filterOptions) {
                                 FilterChip(
                                     selected = state.selectedFilter == filterValue,

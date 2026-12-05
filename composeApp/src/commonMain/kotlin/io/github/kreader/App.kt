@@ -77,7 +77,6 @@ fun App() {
                     onBookClick = { book -> selectedBook = book },
                     onSelectVaultFolder = { uriOrPath -> libraryViewModel.setVault(uriOrPath) },
                     onRefreshVault = { libraryViewModel.refreshVault() },
-                    onChangeVaultFolder = { /* handled inside LibraryScreen via folderPickerLauncher */ },
                     onOpenGlobalSettings = { showGlobalSettings = true },
                     onDeleteBook = { book -> libraryViewModel.deleteBook(book) },
                     onDeleteBooks = { books -> libraryViewModel.deleteBooks(books) },
@@ -174,32 +173,38 @@ fun App() {
                         libraryUiState.seriesList.find { it.id == folder }
                     }
                 }
-                val chapterIdx = remember(bookToRead.id, seriesForBook) {
-                    seriesForBook?.chapters?.indexOfFirst { it.id == bookToRead.id } ?: -1
+                val seriesChapters = remember(seriesForBook, bookToRead) {
+                    seriesForBook?.chapters ?: listOf(bookToRead)
                 }
-                val previousChapter = if (chapterIdx > 0 && seriesForBook != null) {
-                    seriesForBook.chapters[chapterIdx - 1]
-                } else null
-                val nextChapter = if (chapterIdx >= 0 && seriesForBook != null && chapterIdx + 1 < seriesForBook.chapters.size) {
-                    seriesForBook.chapters[chapterIdx + 1]
-                } else null
+                val isSeriesSession = seriesForBook != null
+                val sessionKey = seriesForBook?.id ?: bookToRead.id
 
-                val readerViewModel = rememberReaderViewModel(bookRepository, bookToRead)
+                val readerViewModel = rememberReaderViewModel(bookRepository, bookToRead, sessionKey)
+                LaunchedEffect(bookToRead.id) {
+                    readerViewModel.syncExternalBookChange(bookToRead)
+                }
                 val readerUiState by readerViewModel.uiState.collectAsState()
 
                 ReaderScreen(
                     state = readerUiState,
                     seriesTitle = seriesForBook?.title,
-                    previousChapter = previousChapter,
-                    nextChapter = nextChapter,
-                    onSwitchChapter = { targetChapter ->
-                        val latestChapter = libraryUiState.books.find { it.id == targetChapter.id } ?: targetChapter
+                    seriesChapters = seriesChapters,
+                    isSeriesSession = isSeriesSession,
+                    onActiveChapterChanged = { finishedChapter, enteredChapter, initialLocator, progression, pageCount ->
+                        readerViewModel.onChapterCrossed(
+                            finishedChapter = finishedChapter,
+                            enteredChapter = enteredChapter,
+                            initialLocator = initialLocator,
+                            progression = progression,
+                            pageCount = pageCount
+                        )
+                        val latestChapter = libraryUiState.books.find { it.id == enteredChapter.id }
+                            ?.copy(pageCount = pageCount)
+                            ?: enteredChapter
                         selectedBook = latestChapter
                     },
                     onBackClick = { selectedBook = null },
                     onToggleControls = { readerViewModel.toggleControls() },
-                    onPreviousPage = {},
-                    onNextPage = {},
                     onSeek = { target -> readerViewModel.seek(target) },
                     onTocClick = { readerViewModel.openNavigationDrawer(NavigationDrawerTab.CONTENTS) },
                     onDismissNavigationDrawer = { readerViewModel.dismissNavigationDrawer() },

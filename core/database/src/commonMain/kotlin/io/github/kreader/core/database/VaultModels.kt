@@ -15,7 +15,9 @@ data class BookProgressRecord(
     val totalProgression: Float = 0f,
     val lastReadTimestamp: Long? = null,
     val lastLocator: Locator? = null,
-    val preferencesOverride: ReaderPreferencesOverride? = null
+    val preferencesOverride: ReaderPreferencesOverride? = null,
+    val pageCount: Int? = null,
+    val isManga: Boolean? = null
 )
 
 @Serializable

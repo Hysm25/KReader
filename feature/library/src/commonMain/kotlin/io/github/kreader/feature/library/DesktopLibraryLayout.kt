@@ -101,7 +101,6 @@ fun DesktopLibraryLayout(
     onBookClick: (Book) -> Unit,
     onSelectVaultFolder: (String) -> Unit = {},
     onRefreshVault: () -> Unit = {},
-    onChangeVaultFolder: () -> Unit = {},
     onOpenGlobalSettings: () -> Unit = {},
     onDeleteBook: (Book) -> Unit,
     onDeleteBooks: (List<Book>) -> Unit = { books -> books.forEach(onDeleteBook) },

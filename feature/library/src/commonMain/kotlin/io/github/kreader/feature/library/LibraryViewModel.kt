@@ -53,6 +53,7 @@ class LibraryViewModel(
     }
 
     private var latestSeriesCovers: Map<String, String> = emptyMap()
+    private var latestAllItems: List<LibraryItem> = emptyList()
 
     private fun observeBooks() {
         combine(
@@ -63,6 +64,7 @@ class LibraryViewModel(
         }.onEach { (allBooks, seriesCovers) ->
             latestSeriesCovers = seriesCovers
             val (seriesList, allItems) = buildSeriesAndItems(allBooks, seriesCovers)
+            latestAllItems = allItems
             _uiState.update { current ->
                 current.copy(
                     books = allBooks,
@@ -89,10 +91,12 @@ class LibraryViewModel(
                 addAll(deferred)
             }
 
-            // Asynchronously extract metadata for books missing author, cover, or CBZ page count (bounded concurrency)
+            // Asynchronously extract metadata for books missing cover, EPUB author, or CBZ page count (bounded concurrency)
             for (book in prioritized) {
-                val needsMetadata = book.author == null || book.coverPath == null ||
-                    (book.format == BookFormat.CBZ && book.pageCount == null)
+                val needsMetadata = when (book.format) {
+                    BookFormat.CBZ -> book.coverPath == null || book.pageCount == null
+                    BookFormat.EPUB -> book.author == null || book.coverPath == null
+                }
                 if (needsMetadata && !extractingBookIds.contains(book.id)) {
                     extractingBookIds.add(book.id)
                     scope.launch(Dispatchers.IO) {
@@ -148,33 +152,30 @@ class LibraryViewModel(
 
     fun onSearchQueryChanged(query: String) {
         _uiState.update { current ->
-            val (_, allItems) = buildSeriesAndItems(current.books, latestSeriesCovers)
             current.copy(
                 searchQuery = query,
                 filteredBooks = filterAndSortBooks(current.books, query, current.selectedFilter, current.selectedSortOrder),
-                filteredItems = filterAndSortItems(allItems, query, current.selectedFilter, current.selectedSortOrder)
+                filteredItems = filterAndSortItems(latestAllItems, query, current.selectedFilter, current.selectedSortOrder)
             )
         }
     }
 
     fun onFilterChanged(filter: BookFilter) {
         _uiState.update { current ->
-            val (_, allItems) = buildSeriesAndItems(current.books, latestSeriesCovers)
             current.copy(
                 selectedFilter = filter,
                 filteredBooks = filterAndSortBooks(current.books, current.searchQuery, filter, current.selectedSortOrder),
-                filteredItems = filterAndSortItems(allItems, current.searchQuery, filter, current.selectedSortOrder)
+                filteredItems = filterAndSortItems(latestAllItems, current.searchQuery, filter, current.selectedSortOrder)
             )
         }
     }
 
     fun onSortOrderChanged(sortOrder: BookSortOrder) {
         _uiState.update { current ->
-            val (_, allItems) = buildSeriesAndItems(current.books, latestSeriesCovers)
             current.copy(
                 selectedSortOrder = sortOrder,
                 filteredBooks = filterAndSortBooks(current.books, current.searchQuery, current.selectedFilter, sortOrder),
-                filteredItems = filterAndSortItems(allItems, current.searchQuery, current.selectedFilter, sortOrder)
+                filteredItems = filterAndSortItems(latestAllItems, current.searchQuery, current.selectedFilter, sortOrder)
             )
         }
     }

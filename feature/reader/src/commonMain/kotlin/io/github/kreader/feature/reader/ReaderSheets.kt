@@ -276,11 +276,15 @@ private fun ContentsTabContent(
             )
         }
     } else {
+        val flatToc = remember(tocItems) { flattenToc(tocItems) }
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            items(flattenToc(tocItems)) { flatItem ->
+            items(
+                items = flatToc,
+                key = { flatItem -> "${flatItem.depth}:${flatItem.item.locator.href}:${flatItem.item.title}" }
+            ) { flatItem ->
                 val isActive = normalizeTocHref(currentLocator?.href).let { curr ->
                     curr.isNotBlank() && curr == normalizeTocHref(flatItem.item.locator.href)
                 }
@@ -334,7 +338,10 @@ private fun BookmarksTabContent(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(bookmarks) { bookmark ->
+            items(
+                items = bookmarks,
+                key = { it.id }
+            ) { bookmark ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -587,7 +594,12 @@ fun ReaderSearchSheet(
                         modifier = Modifier.fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        items(results) { result ->
+                        items(
+                            items = results,
+                            key = { result ->
+                                "${result.href}:${result.locations.totalProgression}:${result.locations.position}:${result.text?.highlight?.hashCode()}"
+                            }
+                        ) { result ->
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1536,14 +1548,4 @@ private fun ThemeOption(
             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
         )
     }
-}
-
-private fun parseHexToColor(hex: String): Color {
-    val clean = hex.removePrefix("#")
-    val colorLong = when (clean.length) {
-        6 -> "FF$clean".toLongOrNull(16) ?: 0xFFFEF08A
-        8 -> clean.toLongOrNull(16) ?: 0xFFFEF08A
-        else -> 0xFFFEF08A
-    }
-    return Color(colorLong)
 }

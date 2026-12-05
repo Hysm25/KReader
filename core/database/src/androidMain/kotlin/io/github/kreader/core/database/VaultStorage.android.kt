@@ -74,6 +74,9 @@ actual class VaultStorage(private val context: Context) {
         fileMutexes.getOrPut(fileName) { Mutex() }
     private val coverMutex = Mutex()
     private val configFileUriCache = ConcurrentHashMap<String, Uri>()
+    private val vaultCoverDocCache = ConcurrentHashMap<String, DocumentFile>()
+    @Volatile
+    private var vaultCoverIndexPopulated = false
 
     private fun loadInitialVault(): String? {
         val saved = prefs.getString("active_vault_uri", null) ?: return null
@@ -101,6 +104,8 @@ actual class VaultStorage(private val context: Context) {
         }
         _activeVaultUriOrPath.value = uriOrPath
         configFileUriCache.clear()
+        vaultCoverDocCache.clear()
+        vaultCoverIndexPopulated = false
         registerVaultContentObserver(uriOrPath)
     }
 
@@ -152,6 +157,17 @@ actual class VaultStorage(private val context: Context) {
         val kreaderDir = root.findFile(".kreader")
         if (kreaderDir != null) {
             cleanupStrayDuplicates(kreaderDir)
+            val coversSub = kreaderDir.findFile("covers")
+            if (coversSub != null) {
+                val map = HashMap<String, DocumentFile>()
+                for (doc in coversSub.listFiles()) {
+                    val key = doc.name?.let { stripBookExtension(it).substringBeforeLast(".") } ?: continue
+                    map[key] = doc
+                }
+                vaultCoverDocCache.clear()
+                vaultCoverDocCache.putAll(map)
+                vaultCoverIndexPopulated = true
+            }
         }
         val books = mutableListOf<VaultBookFile>()
         val seriesCovers = mutableMapOf<String, BookSource>()
@@ -308,8 +324,10 @@ actual class VaultStorage(private val context: Context) {
     actual suspend fun saveCover(coverName: String, bytes: ByteArray): String? = coverMutex.withLock {
         markSelfWrite()
         withContext(Dispatchers.IO) {
+            val cacheKey = stripBookExtension(coverName).substringBeforeLast(".")
             // 1. Save inside vault .kreader/covers/
             runCatching {
+                vaultCoverDocCache.remove(cacheKey)
                 val coversDir = getOrCreateSubDir("covers")
                 if (coversDir != null) {
                     val nameWithoutExt = coverName.substringBeforeLast(".")
@@ -328,6 +346,7 @@ actual class VaultStorage(private val context: Context) {
                             out.write(bytes)
                             out.flush()
                         }
+                        vaultCoverDocCache[cacheKey] = coverFile
                     }
                 }
             }
@@ -361,21 +380,39 @@ actual class VaultStorage(private val context: Context) {
             return@withContext matchingLocal.absolutePath
         }
 
-        // Restore from vault .kreader/covers/ if not present in cache
-        val coversDir = getOrCreateSubDir("covers") ?: return@withContext null
-        val coverDoc = coversDir.listFiles().firstOrNull { doc ->
-            val b = doc.name?.let { stripBookExtension(it).substringBeforeLast(".") }
-            b == cleanBase
+        // Restore from vault .kreader/covers/ if not present in cache (use batch-indexed DocumentFile map)
+        val coverDoc = coverMutex.withLock {
+            if (!vaultCoverIndexPopulated) {
+                val coversDir = getOrCreateSubDir("covers")
+                if (coversDir != null) {
+                    for (doc in coversDir.listFiles()) {
+                        val key = doc.name?.let { stripBookExtension(it).substringBeforeLast(".") } ?: continue
+                        vaultCoverDocCache[key] = doc
+                    }
+                    vaultCoverIndexPopulated = true
+                }
+            }
+            vaultCoverDocCache[cleanBase]
         } ?: return@withContext null
         runCatching {
             cacheCoversDir.mkdirs()
             val localCover = File(cacheCoversDir, coverDoc.name ?: coverName)
+            val tempFile = File(cacheCoversDir, "${coverDoc.name ?: coverName}.tmp")
             context.contentResolver.openInputStream(coverDoc.uri)?.use { input ->
-                localCover.outputStream().use { output ->
+                tempFile.outputStream().use { output ->
                     input.copyTo(output)
                 }
             }
-            if (localCover.exists() && localCover.length() > 0L) localCover.absolutePath else null
+            if (tempFile.exists() && tempFile.length() > 0L) {
+                if (!tempFile.renameTo(localCover)) {
+                    tempFile.copyTo(localCover, overwrite = true)
+                    tempFile.delete()
+                }
+                localCover.absolutePath
+            } else {
+                tempFile.delete()
+                null
+            }
         }.getOrNull()
     }
 
@@ -388,6 +425,7 @@ actual class VaultStorage(private val context: Context) {
                 if (b == cleanBase) file.delete()
             }
 
+            vaultCoverDocCache.remove(cleanBase)
             val coversDir = getOrCreateSubDir("covers")
             coversDir?.listFiles()?.forEach { doc ->
                 val b = doc.name?.let { stripBookExtension(it).substringBeforeLast(".") }

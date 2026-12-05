@@ -166,9 +166,17 @@ actual fun EpubNavigatorHost(
     }
 
     // 1. Open EPUB Document
+    DisposableEffect(document) {
+        val openedDoc = document
+        onDispose {
+            runCatching { openedDoc?.close() }
+        }
+    }
+
     LaunchedEffect(book.id) {
         isLoading = true
         errorMessage = null
+        imageCache.clear()
         withContext(Dispatchers.IO) {
             val path = when (val source = book.source) {
                 is BookSource.FilePath -> source.path

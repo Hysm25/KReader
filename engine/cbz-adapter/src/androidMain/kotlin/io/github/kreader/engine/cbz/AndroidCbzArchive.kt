@@ -40,7 +40,8 @@ data class CbzDecodedPage(
 class AndroidCbzArchive private constructor(
     private val zipFile: ZipFile,
     val metadata: CbzArchiveMetadata,
-    val pages: List<CbzPageEntry>
+    val pages: List<CbzPageEntry>,
+    private val pinnedCachePath: String? = null
 ) : Closeable {
 
     private val closed = AtomicBoolean(false)
@@ -50,7 +51,7 @@ class AndroidCbzArchive private constructor(
     suspend fun extractCoverBytes(maxDimension: Int = 540): ByteArray? = withContext(Dispatchers.IO) {
         if (closed.get()) return@withContext null
         val coverName = metadata.coverEntryName ?: return@withContext null
-        val entry = zipFile.getEntry(coverName) ?: return@withContext null
+        val entry = runCatching { zipFile.getEntry(coverName) }.getOrNull() ?: return@withContext null
         decodeCoverBytes(entry, maxDimension)
     }
 
@@ -66,7 +67,8 @@ class AndroidCbzArchive private constructor(
         val sampleCount = minOf(pages.size, 6)
         val ratios = mutableListOf<Float>()
         for (i in 0 until sampleCount) {
-            val entry = zipFile.getEntry(pages[i].entryName) ?: continue
+            if (closed.get()) break
+            val entry = runCatching { zipFile.getEntry(pages[i].entryName) }.getOrNull() ?: continue
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             runCatching {
                 zipFile.getInputStream(entry).use { stream ->
@@ -107,7 +109,8 @@ class AndroidCbzArchive private constructor(
         isWebtoon: Boolean
     ): CbzDecodedPage? = withContext(Dispatchers.IO) {
         if (closed.get() || pageIndex !in pages.indices) return@withContext null
-        val entry = zipFile.getEntry(pages[pageIndex].entryName) ?: return@withContext null
+        val entry = runCatching { zipFile.getEntry(pages[pageIndex].entryName) }.getOrNull()
+            ?: return@withContext null
 
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         runCatching {
@@ -160,14 +163,17 @@ class AndroidCbzArchive private constructor(
 
         var attempt = 0
         while (attempt < 3) {
+            if (closed.get()) return@withContext null
             try {
                 val options = BitmapFactory.Options().apply {
                     inSampleSize = sampleSize
                     inPreferredConfig = preferredConfig
                 }
-                val bitmap = zipFile.getInputStream(entry).use { stream ->
-                    BitmapFactory.decodeStream(stream, null, options)
-                } ?: return@withContext null
+                val bitmap = runCatching {
+                    zipFile.getInputStream(entry).use { stream ->
+                        BitmapFactory.decodeStream(stream, null, options)
+                    }
+                }.getOrNull() ?: return@withContext null
                 return@withContext CbzDecodedPage(
                     pageIndex = pageIndex,
                     slices = listOf(bitmap),
@@ -259,7 +265,10 @@ class AndroidCbzArchive private constructor(
         if (rawW <= 0 || rawH <= 0) return null
 
         var sampleSize = 1
-        while ((rawW / (sampleSize * 2)) >= maxDimension || (rawH / (sampleSize * 2)) >= maxDimension) {
+        while ((rawW / (sampleSize * 2)) >= maxDimension && (rawH / (sampleSize * 2)) >= maxDimension) {
+            sampleSize *= 2
+        }
+        while ((rawW / sampleSize) > 2048 || (rawH / sampleSize) > 2048) {
             sampleSize *= 2
         }
 
@@ -286,6 +295,7 @@ class AndroidCbzArchive private constructor(
     override fun close() {
         if (closed.compareAndSet(false, true)) {
             runCatching { zipFile.close() }
+            pinnedCachePath?.let { CbzArchiveCache.unpinArchivePath(it) }
         }
     }
 
@@ -299,11 +309,22 @@ class AndroidCbzArchive private constructor(
             withContext(Dispatchers.IO) {
                 val fileResult = CbzArchiveCache.resolveArchiveFile(context, source)
                 fileResult.mapCatching { file ->
-                    openFile(file)
+                    val pinPath = if (source is BookSource.ContentUri) file.absolutePath else null
+                    if (pinPath != null) {
+                        CbzArchiveCache.pinArchivePath(pinPath)
+                    }
+                    try {
+                        openFile(file, pinPath)
+                    } catch (t: Throwable) {
+                        if (pinPath != null) {
+                            CbzArchiveCache.unpinArchivePath(pinPath)
+                        }
+                        throw t
+                    }
                 }
             }
 
-        fun openFile(file: File): AndroidCbzArchive {
+        fun openFile(file: File, pinnedCachePath: String? = null): AndroidCbzArchive {
             val zip = ZipFile(file)
             return try {
                 var comicInfoEntry: ZipEntry? = null
@@ -355,7 +376,7 @@ class AndroidCbzArchive private constructor(
                     pages = pages
                 )
 
-                AndroidCbzArchive(zip, metadata, pages)
+                AndroidCbzArchive(zip, metadata, pages, pinnedCachePath)
             } catch (t: Throwable) {
                 runCatching { zip.close() }
                 throw t

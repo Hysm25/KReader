@@ -1,11 +1,9 @@
 package io.github.kreader.feature.reader
 
-import androidx.compose.animation.AnimatedVisibility
+import android.content.Context
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -18,32 +16,20 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.NavigateBefore
-import androidx.compose.material.icons.automirrored.rounded.NavigateNext
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -51,6 +37,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -76,34 +63,220 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import io.github.kreader.core.engine.TocItem
 import io.github.kreader.core.model.Book
+import io.github.kreader.core.model.BookSource
 import io.github.kreader.core.model.CbzImageFit
 import io.github.kreader.core.model.CbzReadingMode
 import io.github.kreader.core.model.Locator
 import io.github.kreader.engine.cbz.AndroidCbzArchive
+import io.github.kreader.engine.cbz.CbzBitmapCache
 import io.github.kreader.engine.cbz.CbzDecodedPage
 import io.github.kreader.engine.cbz.CbzPageLoader
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private sealed interface CbzOpenState {
     data object Loading : CbzOpenState
-    data class Ready(val loader: CbzPageLoader, val pageCount: Int) : CbzOpenState
+    data object Ready : CbzOpenState
     data class Error(val message: String) : CbzOpenState
+}
+
+/**
+ * Manages open CBZ chapter archives, a shared bounded [CbzBitmapCache], and sliding-window
+ * eviction (`[activeChapterIndex - 1 .. activeChapterIndex + 1]`) for flat memory usage across
+ * long multi-chapter reading sessions.
+ */
+private class AndroidCbzSession(
+    private val context: Context,
+    private val chapters: List<Book>,
+    private val isSeriesSession: Boolean,
+    private val scope: CoroutineScope
+) {
+    val bitmapCache = CbzBitmapCache()
+    val loaders = mutableStateMapOf<String, CbzPageLoader>()
+    val resolvedCounts = mutableStateMapOf<String, Int>()
+    private val mutex = Mutex()
+    private val inFlightOpens = mutableMapOf<String, Deferred<CbzPageLoader?>>()
+
+    var initialized by mutableStateOf(false)
+    var activeChapterId by mutableStateOf<String?>(null)
+    var activeChapterIndex by mutableIntStateOf(0)
+    var loadedStartIndex by mutableIntStateOf(0)
+    var loadedEndIndex by mutableIntStateOf(0)
+
+    init {
+        for (ch in chapters) {
+            val count = ch.pageCount?.takeIf { it > 0 }
+            if (count != null) {
+                resolvedCounts[ch.id] = count
+            }
+        }
+    }
+
+    suspend fun openChapter(chapter: Book, updateTimelineCount: Boolean = true): CbzPageLoader? {
+        loaders[chapter.id]?.let { existing ->
+            if (updateTimelineCount && resolvedCounts[chapter.id] != existing.pageCount) {
+                mutex.withLock {
+                    resolvedCounts[chapter.id] = existing.pageCount
+                }
+            }
+            return existing
+        }
+
+        val deferred = mutex.withLock {
+            loaders[chapter.id]?.let { existing ->
+                if (updateTimelineCount && resolvedCounts[chapter.id] != existing.pageCount) {
+                    resolvedCounts[chapter.id] = existing.pageCount
+                }
+                return existing
+            }
+            inFlightOpens[chapter.id]?.takeIf { it.isActive } ?: scope.async(Dispatchers.IO) {
+                try {
+                    val archive = AndroidCbzArchive.open(context, chapter.source).getOrNull()
+                    if (archive == null || archive.pageCount <= 0) {
+                        archive?.close()
+                        null
+                    } else {
+                        val loader = CbzPageLoader(
+                            archive = archive,
+                            cacheNamespace = chapter.id,
+                            bitmapCache = bitmapCache
+                        )
+                        mutex.withLock {
+                            loaders[chapter.id] = loader
+                            if (updateTimelineCount) {
+                                resolvedCounts[chapter.id] = archive.pageCount
+                            }
+                        }
+                        loader
+                    }
+                } finally {
+                    mutex.withLock {
+                        inFlightOpens.remove(chapter.id)
+                    }
+                }
+            }.also { inFlightOpens[chapter.id] = it }
+        }
+        val result = deferred.await()
+        if (result != null && updateTimelineCount && resolvedCounts[chapter.id] != result.pageCount) {
+            mutex.withLock {
+                resolvedCounts[chapter.id] = result.pageCount
+            }
+        }
+        return result
+    }
+
+    suspend fun openInitialAndDetectMode(
+        chapter: Book,
+        fallbackTitle: String
+    ): Triple<CbzPageLoader?, Boolean?, CbzReadingMode?> = coroutineScope {
+        val archive = AndroidCbzArchive.open(context, chapter.source).getOrNull()
+        if (archive == null || archive.pageCount <= 0) {
+            archive?.close()
+            return@coroutineScope Triple(null, null, null)
+        }
+        val detectedMode = archive.detectPreferredReadingMode(fallbackTitle)
+        val isMangaRtl = archive.metadata.isMangaRtl
+        val loader = CbzPageLoader(
+            archive = archive,
+            cacheNamespace = chapter.id,
+            bitmapCache = bitmapCache
+        )
+        mutex.withLock {
+            loaders[chapter.id] = loader
+            resolvedCounts[chapter.id] = archive.pageCount
+        }
+        Triple(loader, isMangaRtl, detectedMode)
+    }
+
+    fun ensureChapterInLoadedRange(chapterIndex: Int) {
+        if (chapterIndex !in chapters.indices) return
+        if (chapterIndex > loadedEndIndex) {
+            loadedEndIndex = chapterIndex
+        }
+        if (chapterIndex < loadedStartIndex) {
+            loadedStartIndex = chapterIndex
+        }
+    }
+
+    fun preloadAdjacent(
+        targetChapterIndex: Int,
+        isNext: Boolean,
+        isWebtoon: Boolean,
+        reqWidth: Int,
+        reqHeight: Int
+    ) {
+        if (!isSeriesSession || targetChapterIndex !in chapters.indices) return
+        val targetChapter = chapters[targetChapterIndex]
+        scope.launch(Dispatchers.IO) {
+            val loader = openChapter(targetChapter, updateTimelineCount = isNext) ?: return@launch
+            val total = loader.pageCount
+            if (total <= 0) return@launch
+            if (isNext) {
+                if (targetChapterIndex > loadedEndIndex) {
+                    loadedEndIndex = targetChapterIndex
+                }
+                val pagesToWarm = if (total > 1) listOf(0, 1) else listOf(0)
+                loader.preloadPages(pagesToWarm, isWebtoon, reqWidth, reqHeight, scope)
+            } else {
+                val pagesToWarm = if (total > 1) listOf(total - 1, total - 2) else listOf(total - 1)
+                loader.preloadPages(pagesToWarm, isWebtoon, reqWidth, reqHeight, scope)
+            }
+        }
+    }
+
+    suspend fun evictOutsideWindow(centerChapterIndex: Int) {
+        val toClose = mutableListOf<CbzPageLoader>()
+        mutex.withLock {
+            val iter = loaders.entries.iterator()
+            while (iter.hasNext()) {
+                val (id, loader) = iter.next()
+                val idx = chapters.indexOfFirst { it.id == id }
+                if (idx < 0 || abs(idx - centerChapterIndex) > 1) {
+                    iter.remove()
+                    toClose.add(loader)
+                }
+            }
+        }
+        for (loader in toClose) {
+            loader.close()
+        }
+    }
+
+    fun closeAll() {
+        inFlightOpens.values.forEach { it.cancel() }
+        inFlightOpens.clear()
+        loaders.values.forEach { it.close() }
+        loaders.clear()
+        bitmapCache.evictAll()
+    }
 }
 
 @Composable
 actual fun CbzNavigatorHost(
     book: Book,
+    seriesChapters: List<Book>,
+    isSeriesSession: Boolean,
     initialLocator: Locator?,
     readingMode: CbzReadingMode,
     imageFit: CbzImageFit,
     controller: EpubNavigatorController,
-    previousChapterTitle: String?,
-    nextChapterTitle: String?,
-    onGoToPreviousChapter: (() -> Unit)?,
-    onGoToNextChapter: (() -> Unit)?,
+    onActiveChapterChanged: (
+        finishedChapter: Book?,
+        enteredChapter: Book,
+        initialLocator: Locator,
+        progression: Float,
+        pageCount: Int
+    ) -> Unit,
     onProgressChanged: (progression: Float, locator: Locator) -> Unit,
     onTableOfContentsLoaded: (List<TocItem>) -> Unit,
     onPageCountLoaded: (Int) -> Unit,
@@ -116,49 +289,115 @@ actual fun CbzNavigatorHost(
 
     val currentOnProgressChanged by rememberUpdatedState(onProgressChanged)
     val currentOnTap by rememberUpdatedState(onTap)
-    val currentOnGoToNextChapter by rememberUpdatedState(onGoToNextChapter)
-    val currentOnGoToPreviousChapter by rememberUpdatedState(onGoToPreviousChapter)
+    val currentOnActiveChapterChanged by rememberUpdatedState(onActiveChapterChanged)
+    val currentOnTableOfContentsLoaded by rememberUpdatedState(onTableOfContentsLoaded)
+    val currentOnPageCountLoaded by rememberUpdatedState(onPageCountLoaded)
+    val currentOnCbzMetadataLoaded by rememberUpdatedState(onCbzMetadataLoaded)
 
-    var openState by remember(book.id, book.source) {
+    val sessionKey = remember(isSeriesSession, book.cbzSeriesFolder, book.id) {
+        if (isSeriesSession) (book.cbzSeriesFolder ?: book.id) else book.id
+    }
+    val chapterIdsKey = remember(seriesChapters, book.id) {
+        if (seriesChapters.isEmpty()) listOf(book.id) else seriesChapters.map { it.id }
+    }
+    val chapters = remember(sessionKey, chapterIdsKey) {
+        seriesChapters.ifEmpty { listOf(book) }
+    }
+    val session = remember(sessionKey) {
+        AndroidCbzSession(context, chapters, isSeriesSession, scope)
+    }
+
+    var openState by remember(sessionKey) {
         mutableStateOf<CbzOpenState>(CbzOpenState.Loading)
     }
-
-    LaunchedEffect(book.id, book.source) {
-        openState = CbzOpenState.Loading
-        val result = AndroidCbzArchive.open(context, book.source)
-        result.fold(
-            onSuccess = { archive ->
-                val count = archive.pageCount
-                if (count <= 0) {
-                    archive.close()
-                    openState = CbzOpenState.Error("No readable images found in CBZ archive.")
-                } else {
-                    val detectedMode = archive.detectPreferredReadingMode(
-                        book.cbzSeriesFolder?.substringAfterLast('/') ?: book.title
-                    )
-                    val loader = CbzPageLoader(archive)
-                    onPageCountLoaded(count)
-                    onCbzMetadataLoaded(count, archive.metadata.isMangaRtl, detectedMode)
-                    val toc = List(count) { idx ->
-                        TocItem(
-                            title = "Page ${idx + 1}",
-                            locator = cbzPageLocator(idx, count)
-                        )
-                    }
-                    onTableOfContentsLoaded(toc)
-                    openState = CbzOpenState.Ready(loader, count)
-                }
-            },
-            onFailure = { err ->
-                openState = CbzOpenState.Error(err.message ?: "Failed to open CBZ archive")
-            }
-        )
+    var currentPageInActiveChapter by remember(sessionKey) {
+        mutableIntStateOf(0)
     }
 
-    DisposableEffect(openState) {
-        val ready = openState as? CbzOpenState.Ready
+    DisposableEffect(session) {
         onDispose {
-            ready?.loader?.close()
+            session.closeAll()
+        }
+    }
+
+    // Initialize session or jump when book changes externally (not via internal swipe crossing)
+    LaunchedEffect(sessionKey, book.id) {
+        if (session.initialized && session.activeChapterId == book.id) {
+            return@LaunchedEffect
+        }
+
+        openState = CbzOpenState.Loading
+        val targetChIdx = chapters.indexOfFirst { it.id == book.id }.coerceAtLeast(0)
+        val fallbackTitle = book.cbzSeriesFolder?.substringAfterLast('/') ?: book.title
+
+        val prevPeekJob = if (isSeriesSession && targetChIdx > 0 &&
+            session.resolvedCounts[chapters[targetChIdx - 1].id] == null
+        ) {
+            val prevChapter = chapters[targetChIdx - 1]
+            val timeoutMs = if (prevChapter.source is BookSource.FilePath) 1500L else 550L
+            async(Dispatchers.IO) {
+                withTimeoutOrNull(timeoutMs) {
+                    session.openChapter(prevChapter)
+                }
+            }
+        } else null
+
+        val (loader, isMangaRtl, detectedMode) = session.openInitialAndDetectMode(book, fallbackTitle)
+        if (loader == null || loader.pageCount <= 0) {
+            prevPeekJob?.cancel()
+            openState = CbzOpenState.Error("No readable images found in CBZ archive.")
+            return@LaunchedEffect
+        }
+
+        prevPeekJob?.await()
+
+        val count = loader.pageCount
+        val initialPage = cbzInitialPageIndex(initialLocator, count)
+        session.activeChapterIndex = targetChIdx
+        session.activeChapterId = book.id
+        session.loadedStartIndex = if (isSeriesSession && targetChIdx > 0 &&
+            session.resolvedCounts[chapters[targetChIdx - 1].id] != null
+        ) {
+            targetChIdx - 1
+        } else {
+            targetChIdx
+        }
+        session.loadedEndIndex = if (isSeriesSession && targetChIdx + 1 < chapters.size &&
+            session.resolvedCounts[chapters[targetChIdx + 1].id] != null
+        ) {
+            targetChIdx + 1
+        } else {
+            targetChIdx
+        }
+        session.initialized = true
+
+        currentPageInActiveChapter = initialPage
+
+        currentOnPageCountLoaded(count)
+        currentOnCbzMetadataLoaded(count, isMangaRtl, detectedMode)
+        currentOnTableOfContentsLoaded(
+            List(count) { idx -> TocItem(title = "Page ${idx + 1}", locator = cbzPageLocator(idx, count)) }
+        )
+        openState = CbzOpenState.Ready
+    }
+
+    val timeline = remember(
+        openState,
+        chapters,
+        isSeriesSession,
+        session.loadedStartIndex,
+        session.loadedEndIndex,
+        session.resolvedCounts.toMap()
+    ) {
+        if (openState !is CbzOpenState.Ready) {
+            emptyList()
+        } else {
+            buildCbzTimeline(
+                chapters = chapters,
+                isSeriesSession = isSeriesSession,
+                loadedChapterRange = session.loadedStartIndex..session.loadedEndIndex,
+                resolvedPageCounts = session.resolvedCounts
+            )
         }
     }
 
@@ -179,12 +418,9 @@ actual fun CbzNavigatorHost(
                 )
             }
 
-            is CbzOpenState.Ready -> {
-                val pageCount = state.pageCount
-                val pageLoader = state.loader
-                var currentPageIndex by remember(book.id, pageCount) {
-                    mutableIntStateOf(cbzInitialPageIndex(initialLocator, pageCount))
-                }
+            CbzOpenState.Ready -> {
+                if (timeline.isEmpty()) return@Box
+                val currentTimeline by rememberUpdatedState(timeline)
 
                 BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                     val density = LocalDensity.current
@@ -195,37 +431,49 @@ actual fun CbzNavigatorHost(
                         CbzReadingMode.MANGA_RTL,
                         CbzReadingMode.COMIC_LTR -> {
                             val isRtl = readingMode == CbzReadingMode.MANGA_RTL
+                            val startIdx = remember(readingMode, sessionKey) {
+                                findTimelineIndexForPage(
+                                    timeline,
+                                    session.activeChapterIndex,
+                                    currentPageInActiveChapter
+                                ).coerceIn(0, timeline.lastIndex)
+                            }
                             val pagerState = rememberPagerState(
-                                initialPage = currentPageIndex.coerceIn(0, pageCount - 1),
-                                pageCount = { pageCount }
+                                initialPage = startIdx.coerceIn(0, timeline.lastIndex),
+                                pageCount = { currentTimeline.size }
                             )
 
-                            DisposableEffect(pagerState, pageCount) {
+                            DisposableEffect(pagerState, sessionKey) {
                                 controller.goNext = {
-                                    if (pagerState.currentPage < pageCount - 1) {
+                                    val totalItems = currentTimeline.size
+                                    if (pagerState.currentPage < totalItems - 1) {
                                         val target = pagerState.currentPage + 1
                                         scope.launch { pagerState.animateScrollToPage(target) }
-                                    } else {
-                                        currentOnGoToNextChapter?.invoke()
                                     }
                                 }
                                 controller.goPrevious = {
                                     if (pagerState.currentPage > 0) {
                                         val target = pagerState.currentPage - 1
                                         scope.launch { pagerState.animateScrollToPage(target) }
-                                    } else {
-                                        currentOnGoToPreviousChapter?.invoke()
                                     }
                                 }
                                 controller.goTo = { locator ->
-                                    val target = cbzInitialPageIndex(locator, pageCount)
-                                    scope.launch { pagerState.scrollToPage(target) }
+                                    val activeChIdx = session.activeChapterIndex
+                                    val activeCh = chapters.getOrNull(activeChIdx)
+                                    val activeCount = activeCh?.let { session.resolvedCounts[it.id] } ?: 1
+                                    val targetPage = cbzInitialPageIndex(locator, activeCount)
+                                    val idx = findTimelineIndexForPage(currentTimeline, activeChIdx, targetPage)
+                                    scope.launch { pagerState.scrollToPage(idx.coerceIn(0, (currentTimeline.size - 1).coerceAtLeast(0))) }
                                 }
                                 controller.seekToProgression = { targetProg ->
-                                    val target = (targetProg * (pageCount - 1).coerceAtLeast(1))
+                                    val activeChIdx = session.activeChapterIndex
+                                    val activeCh = chapters.getOrNull(activeChIdx)
+                                    val activeCount = activeCh?.let { session.resolvedCounts[it.id] } ?: 1
+                                    val targetPage = (targetProg * (activeCount - 1).coerceAtLeast(1))
                                         .roundToInt()
-                                        .coerceIn(0, pageCount - 1)
-                                    scope.launch { pagerState.scrollToPage(target) }
+                                        .coerceIn(0, activeCount - 1)
+                                    val idx = findTimelineIndexForPage(currentTimeline, activeChIdx, targetPage)
+                                    scope.launch { pagerState.scrollToPage(idx.coerceIn(0, (currentTimeline.size - 1).coerceAtLeast(0))) }
                                 }
                                 onDispose {
                                     controller.goNext = null
@@ -235,145 +483,190 @@ actual fun CbzNavigatorHost(
                                 }
                             }
 
-                            LaunchedEffect(pagerState, pageCount, viewportWidthPx, viewportHeightPx) {
+                            // Expand placeholder previous chapter once settled on its last page
+                            var pendingPlaceholderJump by remember(readingMode, sessionKey) {
+                                mutableStateOf<Pair<Int, Int>?>(null)
+                            }
+                            LaunchedEffect(pagerState) {
+                                snapshotFlow { pagerState.settledPage to pagerState.isScrollInProgress }
+                                    .distinctUntilChanged()
+                                    .collect { (settled, scrolling) ->
+                                        if (scrolling) return@collect
+                                        val item = currentTimeline.getOrNull(settled) as? CbzTimelineItem.Page ?: return@collect
+                                        if (item.isLastPagePlaceholder) {
+                                            val loader = session.openChapter(item.chapter, updateTimelineCount = true) ?: return@collect
+                                            val actualCount = loader.pageCount
+                                            pendingPlaceholderJump = item.chapterIndex to (actualCount - 1).coerceAtLeast(0)
+                                            session.ensureChapterInLoadedRange(item.chapterIndex)
+                                        }
+                                    }
+                            }
+                            LaunchedEffect(timeline) {
+                                val target = pendingPlaceholderJump ?: return@LaunchedEffect
+                                val newIdx = findTimelineIndexForPage(timeline, target.first, target.second)
+                                val resolvedItem = timeline.getOrNull(newIdx) as? CbzTimelineItem.Page ?: return@LaunchedEffect
+                                if (!resolvedItem.isLastPagePlaceholder && resolvedItem.chapterIndex == target.first) {
+                                    pendingPlaceholderJump = null
+                                    pagerState.scrollToPage(newIdx.coerceIn(0, (timeline.size - 1).coerceAtLeast(0)))
+                                    handleTimelineItemFocused(
+                                        item = resolvedItem,
+                                        chapters = chapters,
+                                        session = session,
+                                        isWebtoon = false,
+                                        viewportWidthPx = viewportWidthPx,
+                                        viewportHeightPx = viewportHeightPx,
+                                        scope = scope,
+                                        onPageInChapter = { currentPageInActiveChapter = it },
+                                        onProgressChanged = currentOnProgressChanged,
+                                        onActiveChapterChanged = { finished, entered, loc, prog, count ->
+                                            currentOnPageCountLoaded(count)
+                                            currentOnTableOfContentsLoaded(
+                                                List(count) { i -> TocItem("Page ${i + 1}", cbzPageLocator(i, count)) }
+                                            )
+                                            currentOnActiveChapterChanged(finished, entered, loc, prog, count)
+                                        }
+                                    )
+                                }
+                            }
+
+                            LaunchedEffect(pagerState, viewportWidthPx, viewportHeightPx) {
                                 snapshotFlow { pagerState.currentPage }
                                     .distinctUntilChanged()
-                                    .collect { page ->
-                                        currentPageIndex = page
-                                        val locator = cbzPageLocator(page, pageCount)
-                                        currentOnProgressChanged(locator.locations.totalProgression ?: 0f, locator)
-                                        pageLoader.preloadAround(
-                                            currentPage = page,
+                                    .collect { timelineIdx ->
+                                        val item = currentTimeline.getOrNull(timelineIdx) ?: return@collect
+                                        handleTimelineItemFocused(
+                                            item = item,
+                                            chapters = chapters,
+                                            session = session,
                                             isWebtoon = false,
-                                            reqWidth = viewportWidthPx,
-                                            reqHeight = viewportHeightPx,
-                                            scope = scope
+                                            viewportWidthPx = viewportWidthPx,
+                                            viewportHeightPx = viewportHeightPx,
+                                            scope = scope,
+                                            onPageInChapter = { currentPageInActiveChapter = it },
+                                            onProgressChanged = currentOnProgressChanged,
+                                            onActiveChapterChanged = { finished, entered, loc, prog, count ->
+                                                currentOnPageCountLoaded(count)
+                                                currentOnTableOfContentsLoaded(
+                                                    List(count) { i -> TocItem("Page ${i + 1}", cbzPageLocator(i, count)) }
+                                                )
+                                                currentOnActiveChapterChanged(finished, entered, loc, prog, count)
+                                            }
                                         )
                                     }
                             }
 
-                            Box(modifier = Modifier.fillMaxSize()) {
-                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                    HorizontalPager(
-                                        state = pagerState,
-                                        reverseLayout = isRtl,
-                                        key = { it },
-                                        modifier = Modifier.fillMaxSize()
-                                    ) { pageIndex ->
-                                        val decodedPage by produceState<CbzDecodedPage?>(
-                                            initialValue = pageLoader.getCached(
-                                                pageIndex = pageIndex,
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                HorizontalPager(
+                                    state = pagerState,
+                                    reverseLayout = isRtl,
+                                    key = { idx -> currentTimeline.getOrNull(idx)?.stableKey ?: "idx_$idx" },
+                                    modifier = Modifier.fillMaxSize()
+                                ) { timelineIdx ->
+                                    val item = currentTimeline.getOrNull(timelineIdx)
+                                    when (item) {
+                                        is CbzTimelineItem.ChapterTransition -> {
+                                            ChapterTransitionPage(
+                                                transition = item,
+                                                activeChapterIndex = session.activeChapterIndex,
+                                                readingMode = readingMode,
                                                 isWebtoon = false,
-                                                reqWidth = viewportWidthPx,
-                                                reqHeight = viewportHeightPx
-                                            ),
-                                            key1 = pageIndex,
-                                            key2 = viewportWidthPx
-                                        ) {
-                                            if (value == null) {
-                                                value = pageLoader.loadPage(
-                                                    pageIndex = pageIndex,
+                                                onTap = { currentOnTap() }
+                                            )
+                                        }
+                                        is CbzTimelineItem.Page -> {
+                                            val loader = session.loaders[item.chapter.id]
+                                            LaunchedEffect(item.chapter.id, loader == null) {
+                                                if (loader == null) {
+                                                    session.openChapter(item.chapter)
+                                                }
+                                            }
+                                            val resolvedCount = loader?.pageCount ?: item.chapterPageCount
+                                            val actualPageIdx = if (item.isLastPagePlaceholder) {
+                                                (resolvedCount - 1).coerceAtLeast(0)
+                                            } else {
+                                                item.pageIndex
+                                            }
+
+                                            val decodedPage by produceState<CbzDecodedPage?>(
+                                                initialValue = loader?.getCached(
+                                                    pageIndex = actualPageIdx,
                                                     isWebtoon = false,
                                                     reqWidth = viewportWidthPx,
                                                     reqHeight = viewportHeightPx
-                                                )
+                                                ),
+                                                key1 = item.stableKey,
+                                                key2 = loader,
+                                                key3 = viewportWidthPx
+                                            ) {
+                                                if (value == null && loader != null) {
+                                                    value = loader.loadPage(
+                                                        pageIndex = actualPageIdx,
+                                                        isWebtoon = false,
+                                                        reqWidth = viewportWidthPx,
+                                                        reqHeight = viewportHeightPx
+                                                    )
+                                                }
                                             }
-                                        }
 
-                                        CbzPagedImageViewport(
-                                            decodedPage = decodedPage,
-                                            imageFit = imageFit,
-                                            isSettledCurrentPage = pagerState.settledPage == pageIndex,
-                                            viewportSize = IntSize(viewportWidthPx, viewportHeightPx),
-                                            onTap = { currentOnTap() }
-                                        )
-                                    }
-                                }
-
-                                // Seamless chapter transition pill at chapter boundaries
-                                val showNextChapterPill = pagerState.currentPage == pageCount - 1 && onGoToNextChapter != null
-                                val showPrevChapterPill = pagerState.currentPage == 0 && onGoToPreviousChapter != null && !showNextChapterPill
-                                AnimatedVisibility(
-                                    visible = showNextChapterPill || showPrevChapterPill,
-                                    enter = fadeIn(tween(150)),
-                                    exit = fadeOut(tween(120)),
-                                    modifier = Modifier
-                                        .align(Alignment.BottomCenter)
-                                        .padding(bottom = 18.dp, start = 16.dp, end = 16.dp)
-                                ) {
-                                    if (showNextChapterPill) {
-                                        Button(
-                                            onClick = { onGoToNextChapter?.invoke() },
-                                            shape = RoundedCornerShape(24.dp),
-                                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
-                                        ) {
-                                            Text(
-                                                text = "Next: ${nextChapterTitle ?: "Chapter"}",
-                                                style = MaterialTheme.typography.labelLarge
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Rounded.NavigateNext,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp)
+                                            CbzPagedImageViewport(
+                                                stableKey = item.stableKey,
+                                                pageDisplayNumber = actualPageIdx + 1,
+                                                decodedPage = decodedPage,
+                                                imageFit = imageFit,
+                                                isSettledCurrentPage = pagerState.settledPage == timelineIdx,
+                                                viewportSize = IntSize(viewportWidthPx, viewportHeightPx),
+                                                onTap = { currentOnTap() }
                                             )
                                         }
-                                    } else if (showPrevChapterPill) {
-                                        FilledTonalButton(
-                                            onClick = { onGoToPreviousChapter?.invoke() },
-                                            shape = RoundedCornerShape(24.dp),
-                                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Rounded.NavigateBefore,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text(
-                                                text = "Prev: ${previousChapterTitle ?: "Chapter"}",
-                                                style = MaterialTheme.typography.labelMedium
-                                            )
-                                        }
+                                        null -> Unit
                                     }
                                 }
                             }
                         }
 
                         CbzReadingMode.WEBTOON -> {
-                            val hasPrevHeader = onGoToPreviousChapter != null
-                            val hasNextFooter = onGoToNextChapter != null
-                            val pageItemOffset = if (hasPrevHeader) 1 else 0
+                            val startIdx = remember(readingMode, sessionKey) {
+                                findTimelineIndexForPage(
+                                    timeline,
+                                    session.activeChapterIndex,
+                                    currentPageInActiveChapter
+                                ).coerceIn(0, timeline.lastIndex)
+                            }
                             val listState = rememberLazyListState(
-                                initialFirstVisibleItemIndex = (currentPageIndex.coerceIn(0, pageCount - 1) + pageItemOffset)
+                                initialFirstVisibleItemIndex = startIdx.coerceIn(0, timeline.lastIndex)
                             )
 
-                            DisposableEffect(listState, pageCount, pageItemOffset) {
+                            DisposableEffect(listState, sessionKey) {
                                 controller.goNext = {
-                                    val currPage = (listState.firstVisibleItemIndex - pageItemOffset).coerceIn(0, pageCount - 1)
-                                    if (currPage < pageCount - 1) {
-                                        scope.launch { listState.animateScrollToItem(currPage + 1 + pageItemOffset) }
-                                    } else {
-                                        currentOnGoToNextChapter?.invoke()
+                                    val totalItems = currentTimeline.size
+                                    if (listState.firstVisibleItemIndex < totalItems - 1) {
+                                        val target = listState.firstVisibleItemIndex + 1
+                                        scope.launch { listState.animateScrollToItem(target) }
                                     }
                                 }
                                 controller.goPrevious = {
-                                    val currPage = (listState.firstVisibleItemIndex - pageItemOffset).coerceIn(0, pageCount - 1)
-                                    if (currPage > 0) {
-                                        scope.launch { listState.animateScrollToItem(currPage - 1 + pageItemOffset) }
-                                    } else {
-                                        currentOnGoToPreviousChapter?.invoke()
+                                    if (listState.firstVisibleItemIndex > 0) {
+                                        val target = listState.firstVisibleItemIndex - 1
+                                        scope.launch { listState.animateScrollToItem(target) }
                                     }
                                 }
                                 controller.goTo = { locator ->
-                                    val target = cbzInitialPageIndex(locator, pageCount)
-                                    scope.launch { listState.scrollToItem(target + pageItemOffset) }
+                                    val activeChIdx = session.activeChapterIndex
+                                    val activeCh = chapters.getOrNull(activeChIdx)
+                                    val activeCount = activeCh?.let { session.resolvedCounts[it.id] } ?: 1
+                                    val targetPage = cbzInitialPageIndex(locator, activeCount)
+                                    val idx = findTimelineIndexForPage(currentTimeline, activeChIdx, targetPage)
+                                    scope.launch { listState.scrollToItem(idx.coerceIn(0, (currentTimeline.size - 1).coerceAtLeast(0))) }
                                 }
                                 controller.seekToProgression = { targetProg ->
-                                    val target = (targetProg * (pageCount - 1).coerceAtLeast(1))
+                                    val activeChIdx = session.activeChapterIndex
+                                    val activeCh = chapters.getOrNull(activeChIdx)
+                                    val activeCount = activeCh?.let { session.resolvedCounts[it.id] } ?: 1
+                                    val targetPage = (targetProg * (activeCount - 1).coerceAtLeast(1))
                                         .roundToInt()
-                                        .coerceIn(0, pageCount - 1)
-                                    scope.launch { listState.scrollToItem(target + pageItemOffset) }
+                                        .coerceIn(0, activeCount - 1)
+                                    val idx = findTimelineIndexForPage(currentTimeline, activeChIdx, targetPage)
+                                    scope.launch { listState.scrollToItem(idx.coerceIn(0, (currentTimeline.size - 1).coerceAtLeast(0))) }
                                 }
                                 onDispose {
                                     controller.goNext = null
@@ -383,35 +676,88 @@ actual fun CbzNavigatorHost(
                                 }
                             }
 
-                            LaunchedEffect(listState, pageCount, viewportWidthPx, viewportHeightPx, pageItemOffset) {
+                            // Expand placeholder previous chapter in Webtoon when settled on it
+                            var pendingWebtoonPlaceholderJump by remember(readingMode, sessionKey) {
+                                mutableStateOf<Pair<Int, Int>?>(null)
+                            }
+                            LaunchedEffect(listState) {
                                 snapshotFlow {
-                                    (listState.firstVisibleItemIndex - pageItemOffset).coerceIn(0, pageCount - 1)
+                                    listState.firstVisibleItemIndex to listState.isScrollInProgress
                                 }
                                     .distinctUntilChanged()
-                                    .collect { firstVisible ->
-                                        currentPageIndex = firstVisible
-                                        val locator = cbzPageLocator(firstVisible, pageCount)
-                                        currentOnProgressChanged(locator.locations.totalProgression ?: 0f, locator)
-                                        pageLoader.preloadAround(
-                                            currentPage = firstVisible,
+                                    .collect { (firstIdx, scrolling) ->
+                                        if (scrolling) return@collect
+                                        val item = currentTimeline.getOrNull(firstIdx) as? CbzTimelineItem.Page ?: return@collect
+                                        if (item.isLastPagePlaceholder) {
+                                            val loader = session.openChapter(item.chapter, updateTimelineCount = true) ?: return@collect
+                                            val actualCount = loader.pageCount
+                                            pendingWebtoonPlaceholderJump = item.chapterIndex to (actualCount - 1).coerceAtLeast(0)
+                                            session.ensureChapterInLoadedRange(item.chapterIndex)
+                                        }
+                                    }
+                            }
+                            LaunchedEffect(timeline) {
+                                val target = pendingWebtoonPlaceholderJump ?: return@LaunchedEffect
+                                val newIdx = findTimelineIndexForPage(timeline, target.first, target.second)
+                                val resolvedItem = timeline.getOrNull(newIdx) as? CbzTimelineItem.Page ?: return@LaunchedEffect
+                                if (!resolvedItem.isLastPagePlaceholder && resolvedItem.chapterIndex == target.first) {
+                                    pendingWebtoonPlaceholderJump = null
+                                    listState.scrollToItem(newIdx.coerceIn(0, (timeline.size - 1).coerceAtLeast(0)))
+                                    handleTimelineItemFocused(
+                                        item = resolvedItem,
+                                        chapters = chapters,
+                                        session = session,
+                                        isWebtoon = true,
+                                        viewportWidthPx = viewportWidthPx,
+                                        viewportHeightPx = viewportHeightPx,
+                                        scope = scope,
+                                        onPageInChapter = { currentPageInActiveChapter = it },
+                                        onProgressChanged = currentOnProgressChanged,
+                                        onActiveChapterChanged = { finished, entered, loc, prog, count ->
+                                            currentOnPageCountLoaded(count)
+                                            currentOnTableOfContentsLoaded(
+                                                List(count) { i -> TocItem("Page ${i + 1}", cbzPageLocator(i, count)) }
+                                            )
+                                            currentOnActiveChapterChanged(finished, entered, loc, prog, count)
+                                        }
+                                    )
+                                }
+                            }
+
+                            LaunchedEffect(listState, viewportWidthPx, viewportHeightPx) {
+                                snapshotFlow {
+                                    resolveWebtoonActiveTimelineIndex(listState, currentTimeline.size)
+                                }
+                                    .distinctUntilChanged()
+                                    .collect { timelineIdx ->
+                                        val item = currentTimeline.getOrNull(timelineIdx) ?: return@collect
+                                        handleTimelineItemFocused(
+                                            item = item,
+                                            chapters = chapters,
+                                            session = session,
                                             isWebtoon = true,
-                                            reqWidth = viewportWidthPx,
-                                            reqHeight = viewportHeightPx,
-                                            scope = scope
+                                            viewportWidthPx = viewportWidthPx,
+                                            viewportHeightPx = viewportHeightPx,
+                                            scope = scope,
+                                            onPageInChapter = { currentPageInActiveChapter = it },
+                                            onProgressChanged = currentOnProgressChanged,
+                                            onActiveChapterChanged = { finished, entered, loc, prog, count ->
+                                                currentOnPageCountLoaded(count)
+                                                currentOnTableOfContentsLoaded(
+                                                    List(count) { i -> TocItem("Page ${i + 1}", cbzPageLocator(i, count)) }
+                                                )
+                                                currentOnActiveChapterChanged(finished, entered, loc, prog, count)
+                                            }
                                         )
                                     }
                             }
 
-                            CbzWebtoonViewport(
-                                pageCount = pageCount,
+                            CbzWebtoonTimelineViewport(
+                                timeline = timeline,
+                                session = session,
                                 listState = listState,
-                                pageLoader = pageLoader,
                                 viewportWidthPx = viewportWidthPx,
                                 viewportHeightPx = viewportHeightPx,
-                                previousChapterTitle = previousChapterTitle,
-                                nextChapterTitle = nextChapterTitle,
-                                onGoToPreviousChapter = if (hasPrevHeader) onGoToPreviousChapter else null,
-                                onGoToNextChapter = if (hasNextFooter) onGoToNextChapter else null,
                                 onTap = { currentOnTap() }
                             )
                         }
@@ -422,17 +768,151 @@ actual fun CbzNavigatorHost(
     }
 }
 
+private fun resolveWebtoonActiveTimelineIndex(
+    listState: LazyListState,
+    timelineSize: Int
+): Int {
+    if (timelineSize <= 0) return 0
+    val visible = listState.layoutInfo.visibleItemsInfo
+    if (visible.isEmpty()) return listState.firstVisibleItemIndex.coerceIn(0, timelineSize - 1)
+
+    if (!listState.canScrollForward) {
+        return visible.last().index.coerceIn(0, timelineSize - 1)
+    }
+
+    val first = visible.first()
+    if (visible.size > 1 && first.offset < -(first.size / 2)) {
+        return visible[1].index.coerceIn(0, timelineSize - 1)
+    }
+    return first.index.coerceIn(0, timelineSize - 1)
+}
+
+private suspend fun handleTimelineItemFocused(
+    item: CbzTimelineItem,
+    chapters: List<Book>,
+    session: AndroidCbzSession,
+    isWebtoon: Boolean,
+    viewportWidthPx: Int,
+    viewportHeightPx: Int,
+    scope: CoroutineScope,
+    onPageInChapter: (Int) -> Unit,
+    onProgressChanged: (Float, Locator) -> Unit,
+    onActiveChapterChanged: (Book?, Book, Locator, Float, Int) -> Unit
+) {
+    when (item) {
+        is CbzTimelineItem.Page -> {
+            val loader = session.loaders[item.chapter.id]
+                ?: session.openChapter(item.chapter, updateTimelineCount = !item.isLastPagePlaceholder)
+            val actualCount = loader?.pageCount ?: item.chapterPageCount
+            val actualPageIdx = if (item.isLastPagePlaceholder) {
+                (actualCount - 1).coerceAtLeast(0)
+            } else {
+                item.pageIndex.coerceIn(0, (actualCount - 1).coerceAtLeast(0))
+            }
+            val locator = cbzPageLocator(actualPageIdx, actualCount)
+            val prog = locator.locations.totalProgression ?: 0f
+
+            val prevActiveIdx = session.activeChapterIndex
+            if (item.chapterIndex != prevActiveIdx) {
+                val movingForward = item.chapterIndex > prevActiveIdx
+                val finishedChapter = if (movingForward) {
+                    chapters.getOrNull(prevActiveIdx)?.let { prev ->
+                        val prevCount = session.resolvedCounts[prev.id] ?: prev.pageCount
+                        if (prevCount != null && prevCount > 0) prev.copy(pageCount = prevCount) else prev
+                    }
+                } else null
+                val enteredChapter = if (actualCount > 0 && item.chapter.pageCount != actualCount) {
+                    item.chapter.copy(pageCount = actualCount)
+                } else {
+                    item.chapter
+                }
+                session.activeChapterIndex = item.chapterIndex
+                session.activeChapterId = enteredChapter.id
+                if (!item.isLastPagePlaceholder) {
+                    session.ensureChapterInLoadedRange(item.chapterIndex)
+                }
+                onPageInChapter(actualPageIdx)
+                onActiveChapterChanged(finishedChapter, enteredChapter, locator, prog, actualCount)
+                session.evictOutsideWindow(item.chapterIndex)
+            } else {
+                onPageInChapter(actualPageIdx)
+                onProgressChanged(prog, locator)
+            }
+
+            loader?.preloadAround(
+                currentPage = actualPageIdx,
+                isWebtoon = isWebtoon,
+                reqWidth = viewportWidthPx,
+                reqHeight = viewportHeightPx,
+                scope = scope
+            )
+
+            if (actualPageIdx >= actualCount - 3 && item.chapterIndex + 1 < chapters.size) {
+                session.preloadAdjacent(
+                    targetChapterIndex = item.chapterIndex + 1,
+                    isNext = true,
+                    isWebtoon = isWebtoon,
+                    reqWidth = viewportWidthPx,
+                    reqHeight = viewportHeightPx
+                )
+            }
+            if (actualPageIdx <= 2 && item.chapterIndex - 1 >= 0) {
+                session.preloadAdjacent(
+                    targetChapterIndex = item.chapterIndex - 1,
+                    isNext = false,
+                    isWebtoon = isWebtoon,
+                    reqWidth = viewportWidthPx,
+                    reqHeight = viewportHeightPx
+                )
+            }
+        }
+
+        is CbzTimelineItem.ChapterTransition -> {
+            // Warm adjacent chapters while user views the transition page
+            item.nextChapterIndex?.let { nextIdx ->
+                session.preloadAdjacent(
+                    targetChapterIndex = nextIdx,
+                    isNext = true,
+                    isWebtoon = isWebtoon,
+                    reqWidth = viewportWidthPx,
+                    reqHeight = viewportHeightPx
+                )
+            }
+            session.preloadAdjacent(
+                targetChapterIndex = item.chapterIndex,
+                isNext = false,
+                isWebtoon = isWebtoon,
+                reqWidth = viewportWidthPx,
+                reqHeight = viewportHeightPx
+            )
+            // If moving forward onto the transition page of the currently active chapter,
+            // record 100% completion for the finished chapter immediately.
+            if (session.activeChapterIndex == item.chapterIndex) {
+                val finishedCount = session.resolvedCounts[item.chapter.id]
+                    ?: item.chapter.pageCount
+                    ?: 1
+                val lastLoc = cbzPageLocator((finishedCount - 1).coerceAtLeast(0), finishedCount)
+                onProgressChanged(1f, lastLoc)
+            }
+        }
+    }
+}
+
 @Composable
 private fun CbzPagedImageViewport(
+    stableKey: String,
+    pageDisplayNumber: Int,
     decodedPage: CbzDecodedPage?,
     imageFit: CbzImageFit,
     isSettledCurrentPage: Boolean,
     viewportSize: IntSize,
     onTap: () -> Unit
 ) {
-    val scaleAnim = remember { Animatable(1f) }
-    val offsetAnim = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    val scaleAnim = remember(stableKey) { Animatable(1f) }
+    val offsetAnim = remember(stableKey) { Animatable(Offset.Zero, Offset.VectorConverter) }
     val scope = rememberCoroutineScope()
+    val currentOnTap by rememberUpdatedState(onTap)
+    val currentViewportSize by rememberUpdatedState(viewportSize)
 
     LaunchedEffect(isSettledCurrentPage) {
         if (!isSettledCurrentPage && scaleAnim.value > 1f) {
@@ -445,19 +925,20 @@ private fun CbzPagedImageViewport(
         modifier = Modifier
             .fillMaxSize()
             .clipToBounds()
-            .pointerInput(decodedPage?.pageIndex) {
+            .pointerInput(stableKey) {
                 detectTapGestures(
-                    onTap = { onTap() },
+                    onTap = { currentOnTap() },
                     onDoubleTap = { tapOffset ->
+                        val vp = currentViewportSize
                         scope.launch {
                             if (scaleAnim.value > 1.05f) {
                                 launch { scaleAnim.animateTo(1f, tween(220)) }
                                 launch { offsetAnim.animateTo(Offset.Zero, tween(220)) }
                             } else {
                                 val targetScale = 2.5f
-                                val center = Offset(viewportSize.width / 2f, viewportSize.height / 2f)
+                                val center = Offset(vp.width / 2f, vp.height / 2f)
                                 val rawOffset = (center - tapOffset) * (targetScale - 1f)
-                                val clamped = clampOffset(rawOffset, targetScale, viewportSize)
+                                val clamped = clampOffset(rawOffset, targetScale, vp)
                                 launch { scaleAnim.animateTo(targetScale, tween(220)) }
                                 launch { offsetAnim.animateTo(clamped, tween(220)) }
                             }
@@ -465,7 +946,7 @@ private fun CbzPagedImageViewport(
                     }
                 )
             }
-            .pointerInput(decodedPage?.pageIndex, viewportSize) {
+            .pointerInput(stableKey) {
                 val touchSlop = viewConfiguration.touchSlop
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -477,20 +958,21 @@ private fun CbzPagedImageViewport(
                         val pressedCount = event.changes.count { it.pressed }
                         if (pressedCount == 0) break
 
+                        val vp = currentViewportSize
                         val zoomChange = event.calculateZoom()
                         val panChange = event.calculatePan()
 
                         if (pressedCount >= 2) {
                             val newScale = (scaleAnim.value * zoomChange).coerceIn(1f, 4f)
                             val centroid = event.calculateCentroid(useCurrent = false)
-                            val center = Offset(viewportSize.width / 2f, viewportSize.height / 2f)
+                            val center = Offset(vp.width / 2f, vp.height / 2f)
                             val scaleFactor = if (scaleAnim.value > 0f) newScale / scaleAnim.value else 1f
                             val nextOffset = if (newScale <= 1.01f) {
                                 Offset.Zero
                             } else {
                                 val adjusted = (offsetAnim.value + panChange) * scaleFactor +
                                     (centroid - center) * (1f - scaleFactor)
-                                clampOffset(adjusted, newScale, viewportSize)
+                                clampOffset(adjusted, newScale, vp)
                             }
                             scope.launch {
                                 scaleAnim.snapTo(newScale)
@@ -506,7 +988,7 @@ private fun CbzPagedImageViewport(
                                 val nextOffset = clampOffset(
                                     offsetAnim.value + panChange,
                                     scaleAnim.value,
-                                    viewportSize
+                                    vp
                                 )
                                 scope.launch {
                                     offsetAnim.snapTo(nextOffset)
@@ -514,7 +996,6 @@ private fun CbzPagedImageViewport(
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                             }
                         }
-                        // At 1x zoom with 1 pointer: do NOT consume events so HorizontalPager handles swipes cleanly
                     } while (event.changes.any { it.pressed })
                 }
             },
@@ -545,7 +1026,7 @@ private fun CbzPagedImageViewport(
                     ) {
                         Image(
                             bitmap = imageBitmap,
-                            contentDescription = "Page ${decodedPage.pageIndex + 1}",
+                            contentDescription = "Page $pageDisplayNumber",
                             contentScale = ContentScale.FillWidth,
                             modifier = bitmapModifier
                                 .fillMaxWidth()
@@ -555,7 +1036,7 @@ private fun CbzPagedImageViewport(
                 } else {
                     Image(
                         bitmap = imageBitmap,
-                        contentDescription = "Page ${decodedPage.pageIndex + 1}",
+                        contentDescription = "Page $pageDisplayNumber",
                         contentScale = ContentScale.Fit,
                         modifier = bitmapModifier.fillMaxSize()
                     )
@@ -566,40 +1047,38 @@ private fun CbzPagedImageViewport(
 }
 
 @Composable
-private fun CbzWebtoonViewport(
-    pageCount: Int,
-    listState: androidx.compose.foundation.lazy.LazyListState,
-    pageLoader: CbzPageLoader,
+private fun CbzWebtoonTimelineViewport(
+    timeline: List<CbzTimelineItem>,
+    session: AndroidCbzSession,
+    listState: LazyListState,
     viewportWidthPx: Int,
     viewportHeightPx: Int,
-    previousChapterTitle: String?,
-    nextChapterTitle: String?,
-    onGoToPreviousChapter: (() -> Unit)?,
-    onGoToNextChapter: (() -> Unit)?,
     onTap: () -> Unit
 ) {
     val scaleAnim = remember { Animatable(1f) }
     val offsetAnim = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
     val scope = rememberCoroutineScope()
-    val viewportSize = IntSize(viewportWidthPx, viewportHeightPx)
+    val currentOnTap by rememberUpdatedState(onTap)
+    val currentViewportWidth by rememberUpdatedState(viewportWidthPx)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .clipToBounds()
-            .pointerInput(pageCount) {
+            .pointerInput(Unit) {
                 detectTapGestures(
-                    onTap = { onTap() },
+                    onTap = { currentOnTap() },
                     onDoubleTap = { tapOffset ->
+                        val vpW = currentViewportWidth
                         scope.launch {
                             if (scaleAnim.value > 1.05f) {
                                 launch { scaleAnim.animateTo(1f, tween(220)) }
                                 launch { offsetAnim.animateTo(Offset.Zero, tween(220)) }
                             } else {
                                 val targetScale = 2.5f
-                                val centerX = viewportSize.width / 2f
+                                val centerX = vpW / 2f
                                 val rawX = (centerX - tapOffset.x) * (targetScale - 1f)
-                                val clampedX = clampHorizontalOffset(rawX, targetScale, viewportSize.width)
+                                val clampedX = clampHorizontalOffset(rawX, targetScale, vpW)
                                 launch { scaleAnim.animateTo(targetScale, tween(220)) }
                                 launch { offsetAnim.animateTo(Offset(clampedX, 0f), tween(220)) }
                             }
@@ -607,7 +1086,7 @@ private fun CbzWebtoonViewport(
                     }
                 )
             }
-            .pointerInput(pageCount, viewportSize) {
+            .pointerInput(Unit) {
                 val touchSlop = viewConfiguration.touchSlop
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -619,20 +1098,21 @@ private fun CbzWebtoonViewport(
                         val pressedCount = event.changes.count { it.pressed }
                         if (pressedCount == 0) break
 
+                        val vpW = currentViewportWidth
                         val zoomChange = event.calculateZoom()
                         val panChange = event.calculatePan()
 
                         if (pressedCount >= 2) {
                             val newScale = (scaleAnim.value * zoomChange).coerceIn(1f, 4f)
                             val centroid = event.calculateCentroid(useCurrent = false)
-                            val centerX = viewportSize.width / 2f
+                            val centerX = vpW / 2f
                             val scaleFactor = if (scaleAnim.value > 0f) newScale / scaleAnim.value else 1f
                             val nextX = if (newScale <= 1.01f) {
                                 0f
                             } else {
                                 val adjustedX = (offsetAnim.value.x + panChange.x) * scaleFactor +
                                     (centroid.x - centerX) * (1f - scaleFactor)
-                                clampHorizontalOffset(adjustedX, newScale, viewportSize.width)
+                                clampHorizontalOffset(adjustedX, newScale, vpW)
                             }
                             scope.launch {
                                 scaleAnim.snapTo(newScale)
@@ -651,7 +1131,7 @@ private fun CbzWebtoonViewport(
                                 val nextX = clampHorizontalOffset(
                                     offsetAnim.value.x + panChange.x,
                                     scaleAnim.value,
-                                    viewportSize.width
+                                    vpW
                                 )
                                 scope.launch {
                                     offsetAnim.snapTo(Offset(nextX, 0f))
@@ -662,7 +1142,6 @@ private fun CbzWebtoonViewport(
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                             }
                         }
-                        // At 1x zoom with 1 pointer: LazyColumn receives unmodified touch events
                     } while (event.changes.any { it.pressed })
                 }
             }
@@ -679,118 +1158,86 @@ private fun CbzWebtoonViewport(
                     translationX = offsetAnim.value.x
                 }
         ) {
-            if (onGoToPreviousChapter != null) {
-                item(key = "webtoon_prev_chapter") {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        OutlinedButton(
-                            onClick = onGoToPreviousChapter,
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.NavigateBefore,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Previous: ${previousChapterTitle ?: "Chapter"}")
-                        }
-                    }
-                }
-            }
-
             items(
-                count = pageCount,
-                key = { it }
-            ) { pageIndex ->
-                val decodedPage by produceState<CbzDecodedPage?>(
-                    initialValue = pageLoader.getCached(
-                        pageIndex = pageIndex,
-                        isWebtoon = true,
-                        reqWidth = viewportWidthPx,
-                        reqHeight = viewportHeightPx
-                    ),
-                    key1 = pageIndex,
-                    key2 = viewportWidthPx
-                ) {
-                    if (value == null) {
-                        value = pageLoader.loadPage(
-                            pageIndex = pageIndex,
+                count = timeline.size,
+                key = { idx -> timeline[idx].stableKey },
+                contentType = { idx ->
+                    if (timeline[idx] is CbzTimelineItem.ChapterTransition) "transition" else "page"
+                }
+            ) { idx ->
+                when (val item = timeline[idx]) {
+                    is CbzTimelineItem.ChapterTransition -> {
+                        ChapterTransitionPage(
+                            transition = item,
+                            activeChapterIndex = session.activeChapterIndex,
+                            readingMode = CbzReadingMode.WEBTOON,
                             isWebtoon = true,
-                            reqWidth = viewportWidthPx,
-                            reqHeight = viewportHeightPx
+                            onTap = { currentOnTap() }
                         )
                     }
-                }
 
-                if (decodedPage == null) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(400.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CircularProgressIndicator()
-                    }
-                } else {
-                    val page = decodedPage!!
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(0.dp)
-                    ) {
-                        for (slice in page.slices) {
-                            val imageBitmap = remember(slice) { slice.asImageBitmap() }
-                            val aspect = (slice.width.toFloat() / slice.height.toFloat()).coerceAtLeast(0.05f)
-                            Image(
-                                bitmap = imageBitmap,
-                                contentDescription = "Page ${pageIndex + 1}",
-                                contentScale = ContentScale.FillWidth,
+                    is CbzTimelineItem.Page -> {
+                        val loader = session.loaders[item.chapter.id]
+                        LaunchedEffect(item.chapter.id, loader == null) {
+                            if (loader == null) {
+                                session.openChapter(item.chapter)
+                            }
+                        }
+                        val resolvedCount = loader?.pageCount ?: item.chapterPageCount
+                        val actualPageIdx = if (item.isLastPagePlaceholder) {
+                            (resolvedCount - 1).coerceAtLeast(0)
+                        } else {
+                            item.pageIndex
+                        }
+
+                        val decodedPage by produceState<CbzDecodedPage?>(
+                            initialValue = loader?.getCached(
+                                pageIndex = actualPageIdx,
+                                isWebtoon = true,
+                                reqWidth = viewportWidthPx,
+                                reqHeight = viewportHeightPx
+                            ),
+                            key1 = item.stableKey,
+                            key2 = loader,
+                            key3 = viewportWidthPx
+                        ) {
+                            if (value == null && loader != null) {
+                                value = loader.loadPage(
+                                    pageIndex = actualPageIdx,
+                                    isWebtoon = true,
+                                    reqWidth = viewportWidthPx,
+                                    reqHeight = viewportHeightPx
+                                )
+                            }
+                        }
+
+                        if (decodedPage == null) {
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .aspectRatio(aspect)
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (onGoToNextChapter != null) {
-                item(key = "webtoon_next_chapter") {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 24.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = "End of Chapter",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Button(
-                                onClick = onGoToNextChapter,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth()
+                                    .height(400.dp),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text("Next Chapter: ${nextChapterTitle ?: "Continue"}")
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.NavigateNext,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                CircularProgressIndicator()
+                            }
+                        } else {
+                            val page = decodedPage!!
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(0.dp)
+                            ) {
+                                for (slice in page.slices) {
+                                    val imageBitmap = remember(slice) { slice.asImageBitmap() }
+                                    val aspect = (slice.width.toFloat() / slice.height.toFloat()).coerceAtLeast(0.05f)
+                                    Image(
+                                        bitmap = imageBitmap,
+                                        contentDescription = "Page ${actualPageIdx + 1}",
+                                        contentScale = ContentScale.FillWidth,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(aspect)
+                                    )
+                                }
                             }
                         }
                     }

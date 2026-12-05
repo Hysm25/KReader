@@ -25,6 +25,7 @@ import kotlin.math.abs
 import kotlin.random.Random
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -32,30 +33,41 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.Clock
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class ReaderViewModel(
     private val bookRepository: BookRepository,
-    val book: Book,
+    initialBook: Book,
     private val scope: CoroutineScope
 ) {
+    var book: Book = initialBook
+        private set
+
+    private val activeBookFlow = MutableStateFlow(initialBook)
+
     private val _uiState = MutableStateFlow(
         ReaderUiState(
-            book = book,
-            currentLocator = book.lastLocator,
-            totalProgression = book.totalProgression,
-            isRtl = if (book.format == BookFormat.CBZ) {
-                book.isManga == true
+            book = initialBook,
+            currentLocator = initialBook.lastLocator,
+            totalProgression = initialBook.totalProgression,
+            isRtl = if (initialBook.format == BookFormat.CBZ) {
+                initialBook.isManga == true
             } else {
-                isRtlText(book.title) || isRtlText(book.author.orEmpty()) || isRtlText(book.description.orEmpty())
+                isRtlText(initialBook.title) ||
+                    isRtlText(initialBook.author.orEmpty()) ||
+                    isRtlText(initialBook.description.orEmpty())
             },
-            totalPageCount = book.pageCount ?: 0,
-            cbzReadingMode = if (book.format == BookFormat.CBZ && book.isManga == true) {
+            totalPageCount = initialBook.pageCount ?: 0,
+            cbzReadingMode = if (initialBook.format == BookFormat.CBZ && initialBook.isManga == true) {
                 CbzReadingMode.MANGA_RTL
             } else {
                 CbzReadingMode.COMIC_LTR
@@ -79,46 +91,108 @@ class ReaderViewModel(
             globalPreferences = prefs
         }.launchIn(scope)
 
-        bookRepository.observeEffectivePreferences(book.id).onEach { prefs ->
-            currentEffectivePreferences = prefs
-            val isFirstOpenCbzManga = book.format == BookFormat.CBZ &&
-                book.lastLocator == null &&
-                book.totalProgression == 0f &&
-                book.isManga == true &&
-                !cbzMangaHintApplied
-            val effectiveCbzMode = if (isFirstOpenCbzManga) {
-                CbzReadingMode.MANGA_RTL
-            } else {
-                prefs.cbzReadingMode
+        activeBookFlow
+            .map { it.id }
+            .distinctUntilChanged()
+            .flatMapLatest { activeId ->
+                bookRepository.observeEffectivePreferences(activeId)
             }
-            _uiState.update { current ->
-                current.copy(
-                    theme = prefs.theme,
-                    typography = pendingTypography ?: prefs.typography,
-                    isScrollMode = prefs.isScrollMode,
-                    pageLayout = prefs.pageLayout,
-                    keepScreenOn = prefs.keepScreenOn,
-                    volumeKeyNavigation = prefs.volumeKeyNavigation,
-                    orientationLock = prefs.orientationLock,
-                    customFonts = prefs.customFonts,
-                    cbzReadingMode = effectiveCbzMode,
-                    cbzImageFit = prefs.cbzImageFit,
-                    isRtl = if (book.format == BookFormat.CBZ) {
-                        effectiveCbzMode == CbzReadingMode.MANGA_RTL
-                    } else {
-                        current.isRtl
-                    }
-                )
-            }
-        }.launchIn(scope)
+            .onEach { prefs ->
+                currentEffectivePreferences = prefs
+                val currentBook = book
+                val isFirstOpenCbzManga = currentBook.format == BookFormat.CBZ &&
+                    currentBook.lastLocator == null &&
+                    currentBook.totalProgression == 0f &&
+                    currentBook.isManga == true &&
+                    !cbzMangaHintApplied
+                val effectiveCbzMode = if (isFirstOpenCbzManga) {
+                    CbzReadingMode.MANGA_RTL
+                } else {
+                    prefs.cbzReadingMode
+                }
+                _uiState.update { current ->
+                    current.copy(
+                        theme = prefs.theme,
+                        typography = pendingTypography ?: prefs.typography,
+                        isScrollMode = prefs.isScrollMode,
+                        pageLayout = prefs.pageLayout,
+                        keepScreenOn = prefs.keepScreenOn,
+                        volumeKeyNavigation = prefs.volumeKeyNavigation,
+                        orientationLock = prefs.orientationLock,
+                        customFonts = prefs.customFonts,
+                        cbzReadingMode = effectiveCbzMode,
+                        cbzImageFit = prefs.cbzImageFit,
+                        isRtl = if (currentBook.format == BookFormat.CBZ) {
+                            effectiveCbzMode == CbzReadingMode.MANGA_RTL
+                        } else {
+                            current.isRtl
+                        }
+                    )
+                }
+            }.launchIn(scope)
 
-        bookRepository.observeBookmarks(book.id).onEach { bookmarks ->
-            _uiState.update { it.copy(bookmarks = bookmarks) }
-        }.launchIn(scope)
+        activeBookFlow
+            .map { it.id }
+            .distinctUntilChanged()
+            .flatMapLatest { activeId ->
+                bookRepository.observeBookmarks(activeId)
+            }
+            .onEach { bookmarks ->
+                _uiState.update { it.copy(bookmarks = bookmarks) }
+            }.launchIn(scope)
 
         bookRepository.observeCustomThemes().onEach { themes ->
             _uiState.update { it.copy(customThemes = themes) }
         }.launchIn(scope)
+    }
+
+    fun syncExternalBookChange(newBook: Book) {
+        if (newBook.id == book.id) return
+        book = newBook
+        activeBookFlow.value = newBook
+        _uiState.update { current ->
+            current.copy(
+                book = newBook,
+                currentLocator = newBook.lastLocator,
+                totalProgression = newBook.totalProgression,
+                totalPageCount = newBook.pageCount ?: current.totalPageCount
+            )
+        }
+    }
+
+    fun onChapterCrossed(
+        finishedChapter: Book?,
+        enteredChapter: Book,
+        initialLocator: Locator,
+        progression: Float,
+        pageCount: Int
+    ) {
+        cbzMangaHintApplied = true
+        book = enteredChapter
+        activeBookFlow.value = enteredChapter
+        _uiState.update { current ->
+            current.copy(
+                book = enteredChapter,
+                currentLocator = initialLocator,
+                totalProgression = progression,
+                totalPageCount = pageCount
+            )
+        }
+        scope.launch {
+            if (pageCount > 0) {
+                val repoBook = bookRepository.getBook(enteredChapter.id)
+                if (repoBook != null && repoBook.pageCount != pageCount) {
+                    bookRepository.upsertBook(repoBook.copy(pageCount = pageCount))
+                }
+            }
+            val now = Clock.System.now().toEpochMilliseconds()
+            if (finishedChapter != null) {
+                val finishedPages = (finishedChapter.pageCount ?: 1).coerceAtLeast(1)
+                val finishedLoc = cbzPageLocator(finishedPages - 1, finishedPages)
+                bookRepository.updateProgress(finishedChapter.id, 1.0f, finishedLoc, now)
+            }
+            bookRepository.updateProgress(enteredChapter.id, progression, initialLocator, now + 1)
+        }
     }
 
     fun toggleControls() {
@@ -283,12 +357,15 @@ class ReaderViewModel(
     }
 
     @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
-    fun flushPendingTypography() {
-        val pending = pendingTypography ?: return
+    fun flushOnDispose() {
+        val pending = pendingTypography
         pendingTypography = null
         typographySaveJob?.cancel()
         GlobalScope.launch(Dispatchers.Default) {
-            runCatching { persistTypographyOverride(pending) }
+            if (pending != null) {
+                runCatching { persistTypographyOverride(pending) }
+            }
+            runCatching { bookRepository.flushPendingWorkspace() }
         }
     }
 
@@ -322,8 +399,17 @@ class ReaderViewModel(
     fun onCbzMetadataLoaded(pageCount: Int, isMangaRtl: Boolean?, detectedMode: CbzReadingMode? = null) {
         _uiState.update { it.copy(totalPageCount = pageCount) }
         if (book.format != BookFormat.CBZ) return
+        val currentBook = book
         scope.launch {
-            val hasExplicitOverride = bookRepository.hasExplicitCbzReadingModeOverride(book.id)
+            if (currentBook.pageCount != pageCount || (isMangaRtl != null && currentBook.isManga != isMangaRtl)) {
+                bookRepository.upsertBook(
+                    currentBook.copy(
+                        pageCount = pageCount,
+                        isManga = isMangaRtl ?: currentBook.isManga
+                    )
+                )
+            }
+            val hasExplicitOverride = bookRepository.hasExplicitCbzReadingModeOverride(currentBook.id)
             if (!hasExplicitOverride) {
                 val chosenMode = detectedMode ?: if (isMangaRtl == true) CbzReadingMode.MANGA_RTL else null
                 if (chosenMode != null) {
@@ -455,15 +541,16 @@ class ReaderViewModel(
 @Composable
 fun rememberReaderViewModel(
     bookRepository: BookRepository,
-    book: Book
+    book: Book,
+    sessionKey: String = book.id
 ): ReaderViewModel {
     val scope = rememberCoroutineScope()
-    val viewModel = remember(bookRepository, book.id) {
+    val viewModel = remember(bookRepository, sessionKey) {
         ReaderViewModel(bookRepository, book, scope)
     }
     DisposableEffect(viewModel) {
         onDispose {
-            viewModel.flushPendingTypography()
+            viewModel.flushOnDispose()
         }
     }
     return viewModel

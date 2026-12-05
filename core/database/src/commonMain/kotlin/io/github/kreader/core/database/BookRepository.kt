@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -48,6 +49,7 @@ interface BookRepository {
     suspend fun getBook(id: String): Book?
     suspend fun upsertBook(book: Book)
     suspend fun updateProgress(bookId: String, progression: Float, locator: Locator, timestamp: Long)
+    suspend fun flushPendingWorkspace()
     suspend fun deleteBook(id: String)
     suspend fun deleteSeries(seriesFolder: String)
 
@@ -113,6 +115,15 @@ class JsonVaultBookRepository(
         saveWorkspaceJob?.cancel()
         saveWorkspaceJob = scope.launch(ioDispatcher) {
             delay(1000)
+            val snapshot = workspaceMutex.withLock { _workspace.value }
+            vaultStorage.writeConfig(WORKSPACE_FILE, json.encodeToString(snapshot))
+        }
+    }
+
+    override suspend fun flushPendingWorkspace(): Unit = withContext(ioDispatcher) {
+        val pending = saveWorkspaceJob
+        if (pending != null && pending.isActive) {
+            pending.cancel()
             val snapshot = workspaceMutex.withLock { _workspace.value }
             vaultStorage.writeConfig(WORKSPACE_FILE, json.encodeToString(snapshot))
         }
@@ -279,8 +290,8 @@ class JsonVaultBookRepository(
                 addedTimestamp = file.lastModified.takeIf { it > 0L } ?: existing?.addedTimestamp ?: 0L,
                 totalProgression = progressRecord?.totalProgression ?: existing?.totalProgression ?: 0f,
                 lastLocator = progressRecord?.lastLocator ?: existing?.lastLocator,
-                pageCount = existing?.pageCount,
-                isManga = existing?.isManga
+                pageCount = progressRecord?.pageCount ?: existing?.pageCount,
+                isManga = progressRecord?.isManga ?: existing?.isManga
             )
         }
 
@@ -298,14 +309,39 @@ class JsonVaultBookRepository(
     }
 
     override suspend fun upsertBook(book: Book): Unit = withContext(ioDispatcher) {
-        val current = _books.value.toMutableList()
-        val index = current.indexOfFirst { it.id == book.id }
-        if (index >= 0) {
-            current[index] = book
-        } else {
-            current.add(book)
+        _books.update { list ->
+            val index = list.indexOfFirst { it.id == book.id }
+            if (index >= 0) {
+                list.toMutableList().apply { set(index, book) }
+            } else {
+                list + book
+            }
         }
-        _books.value = current
+
+        if (book.pageCount != null || book.isManga != null) {
+            var metadataChanged = false
+            workspaceMutex.withLock {
+                val currentWorkspace = _workspace.value
+                val existingRecord = currentWorkspace.books[book.id]
+                val nextPageCount = book.pageCount ?: existingRecord?.pageCount
+                val nextIsManga = book.isManga ?: existingRecord?.isManga
+                if (existingRecord == null ||
+                    existingRecord.pageCount != nextPageCount ||
+                    existingRecord.isManga != nextIsManga
+                ) {
+                    val updatedBooks = currentWorkspace.books.toMutableMap()
+                    updatedBooks[book.id] = (existingRecord ?: BookProgressRecord(relativePath = book.id)).copy(
+                        pageCount = nextPageCount,
+                        isManga = nextIsManga
+                    )
+                    _workspace.value = currentWorkspace.copy(books = updatedBooks)
+                    metadataChanged = true
+                }
+            }
+            if (metadataChanged) {
+                scheduleSaveWorkspace()
+            }
+        }
 
         // Cache extracted cover thumbnail inside vault .kreader/covers/
         val coverPath = book.coverPath
@@ -320,16 +356,18 @@ class JsonVaultBookRepository(
         locator: Locator,
         timestamp: Long
     ): Unit = withContext(ioDispatcher) {
-        // 1. Update in-memory books
-        _books.value = _books.value.map { book ->
-            if (book.id == bookId) {
-                book.copy(
-                    totalProgression = progression,
-                    lastLocator = locator,
-                    lastReadTimestamp = timestamp
-                )
-            } else {
-                book
+        // 1. Update in-memory books atomically
+        _books.update { list ->
+            list.map { book ->
+                if (book.id == bookId) {
+                    book.copy(
+                        totalProgression = progression,
+                        lastLocator = locator,
+                        lastReadTimestamp = timestamp
+                    )
+                } else {
+                    book
+                }
             }
         }
 

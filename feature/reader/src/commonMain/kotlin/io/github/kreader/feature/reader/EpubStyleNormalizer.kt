@@ -56,12 +56,6 @@ object EpubStyleNormalizer {
             var root = document.documentElement;
             if (root) {
                 root.style.setProperty('--kreader-font-scale', scale);
-                if (root.dataset && root.dataset.kreaderScaled === '1') {
-                    return;
-                }
-                if (root.dataset) {
-                    root.dataset.kreaderScaled = '1';
-                }
             }
 
             var absRegex = /^([\d.]+)(px|pt|in|cm|mm|pc)$/i;
@@ -88,34 +82,51 @@ object EpubStyleNormalizer {
                 }
             }
 
-            try {
-                for (var s = 0; s < document.styleSheets.length; s++) {
-                    try {
-                        var sheet = document.styleSheets[s];
-                        if (sheet && sheet.cssRules) {
-                            processRules(sheet.cssRules);
-                        }
-                    } catch(e) {}
-                }
-            } catch(e) {}
+            function normalizeDom() {
+                try {
+                    for (var s = 0; s < document.styleSheets.length; s++) {
+                        try {
+                            var sheet = document.styleSheets[s];
+                            if (sheet && sheet.cssRules) {
+                                var owner = sheet.ownerNode;
+                                if (!owner || !owner.dataset || owner.dataset.kreaderScaled !== '1') {
+                                    processRules(sheet.cssRules);
+                                    if (owner && owner.dataset) {
+                                        owner.dataset.kreaderScaled = '1';
+                                    }
+                                }
+                            }
+                        } catch(e) {}
+                    }
+                } catch(e) {}
 
-            try {
-                var styledEls = document.querySelectorAll('[style*="font-size"]');
-                for (var k = 0; k < styledEls.length; k++) {
-                    var el = styledEls[k];
-                    var inlineFs = el.style.fontSize;
-                    if (inlineFs) {
-                        var m = inlineFs.trim().match(absRegex);
-                        if (m) {
-                            el.style.setProperty(
-                                'font-size',
-                                'calc(' + inlineFs + ' * var(--kreader-font-scale, 1))',
-                                el.style.getPropertyPriority('font-size')
-                            );
+                try {
+                    var styledEls = document.querySelectorAll('[style*="font-size"]');
+                    for (var k = 0; k < styledEls.length; k++) {
+                        var el = styledEls[k];
+                        if (el.dataset && el.dataset.kreaderScaled === '1') continue;
+                        var inlineFs = el.style.fontSize;
+                        if (inlineFs) {
+                            var m = inlineFs.trim().match(absRegex);
+                            if (m) {
+                                el.style.setProperty(
+                                    'font-size',
+                                    'calc(' + inlineFs + ' * var(--kreader-font-scale, 1))',
+                                    el.style.getPropertyPriority('font-size')
+                                );
+                            }
+                        }
+                        if (el.dataset) {
+                            el.dataset.kreaderScaled = '1';
                         }
                     }
-                }
-            } catch(e) {}
+                } catch(e) {}
+            }
+
+            normalizeDom();
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', normalizeDom, { once: true });
+            }
         })();
         """.trimIndent()
     }

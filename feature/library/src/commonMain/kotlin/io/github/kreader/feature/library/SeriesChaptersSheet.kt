@@ -68,7 +68,9 @@ fun SeriesChaptersSheet(
     }
 
     val continueChapter = remember(series) { resolveContinueReadingChapter(series) }
-    val hasStarted = series.chapters.any { it.lastReadTimestamp != null || it.totalProgression > 0f }
+    val hasStarted = remember(series) {
+        series.chapters.any { it.lastReadTimestamp != null || it.totalProgression > 0f }
+    }
     val interactionSource = remember { MutableInteractionSource() }
 
     Box(
@@ -247,7 +249,8 @@ fun SeriesChaptersSheet(
                 ) {
                     itemsIndexed(
                         items = series.chapters,
-                        key = { _, chapter -> chapter.id }
+                        key = { _, chapter -> chapter.id },
+                        contentType = { _, _ -> "chapter" }
                     ) { index, chapter ->
                         val isContinueTarget = continueChapter?.id == chapter.id
                         val isCompleted = chapter.totalProgression >= 0.99f
