@@ -11,7 +11,12 @@ import java.net.UnknownHostException
 import java.nio.charset.Charset
 import java.util.zip.GZIPInputStream
 
-actual suspend fun fetchRssUrl(url: String, timeoutMs: Int): RssFetchResult = withContext(Dispatchers.IO) {
+actual suspend fun fetchRssUrl(url: String, timeoutMs: Int): RssFetchResult =
+    withContext(Dispatchers.IO) {
+        executeRssHttpGet(url, timeoutMs)
+    }
+
+private fun executeRssHttpGet(url: String, timeoutMs: Int): RssFetchResult {
     val normalizedUrl = url.trim().let { raw ->
         if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
             raw
@@ -20,14 +25,13 @@ actual suspend fun fetchRssUrl(url: String, timeoutMs: Int): RssFetchResult = wi
         }
     }
 
-    try {
+    return try {
         var currentUrl = normalizedUrl
         var redirects = 0
-        var connection: HttpURLConnection
 
         while (true) {
             val parsed = URL(currentUrl)
-            connection = (parsed.openConnection() as HttpURLConnection).apply {
+            val connection = (parsed.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
@@ -42,7 +46,7 @@ actual suspend fun fetchRssUrl(url: String, timeoutMs: Int): RssFetchResult = wi
                 val location = connection.getHeaderField("Location")
                 connection.disconnect()
                 if (location.isNullOrBlank() || redirects >= 5) {
-                    return@withContext RssFetchResult.Error("Too many redirects (HTTP $code)")
+                    return RssFetchResult.Error("Too many redirects (HTTP $code)")
                 }
                 currentUrl = URL(parsed, location).toString()
                 redirects++
@@ -51,7 +55,7 @@ actual suspend fun fetchRssUrl(url: String, timeoutMs: Int): RssFetchResult = wi
 
             if (code !in 200..299) {
                 connection.disconnect()
-                return@withContext RssFetchResult.Error("Server returned HTTP $code")
+                return RssFetchResult.Error("Server returned HTTP $code")
             }
 
             val contentType = connection.contentType.orEmpty()
@@ -73,13 +77,15 @@ actual suspend fun fetchRssUrl(url: String, timeoutMs: Int): RssFetchResult = wi
 
             val body = stream.bufferedReader(charset).use { it.readText() }
             connection.disconnect()
-            return@withContext RssFetchResult.Success(body = body, finalUrl = currentUrl)
+            return RssFetchResult.Success(body = body, finalUrl = currentUrl)
         }
-    } catch (e: UnknownHostException) {
+        @Suppress("UNREACHABLE_CODE")
+        RssFetchResult.Error("Unexpected end of HTTP loop")
+    } catch (_: UnknownHostException) {
         RssFetchResult.Error("Offline or host unreachable", isOfflineOrTimeout = true)
-    } catch (e: SocketTimeoutException) {
+    } catch (_: SocketTimeoutException) {
         RssFetchResult.Error("Connection timed out", isOfflineOrTimeout = true)
-    } catch (e: ConnectException) {
+    } catch (_: ConnectException) {
         RssFetchResult.Error("Unable to connect (offline or refused)", isOfflineOrTimeout = true)
     } catch (e: IOException) {
         RssFetchResult.Error(e.message ?: "Network error", isOfflineOrTimeout = true)
