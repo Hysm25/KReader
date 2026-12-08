@@ -29,11 +29,14 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RssFeed
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -97,6 +100,8 @@ fun LibraryScreen(
     onFilterChanged: (BookFilter) -> Unit = {},
     onSortOrderChanged: (BookSortOrder) -> Unit = {},
     onExportBookToMarkdown: (suspend (Book) -> String?)? = null,
+    rssUnreadCount: Int = 0,
+    onOpenRssFeeds: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
@@ -126,6 +131,8 @@ fun LibraryScreen(
             onFilterChanged = onFilterChanged,
             onSortOrderChanged = onSortOrderChanged,
             onExportBookToMarkdown = onExportBookToMarkdown,
+            rssUnreadCount = rssUnreadCount,
+            onOpenRssFeeds = onOpenRssFeeds,
             modifier = modifier
         )
         return
@@ -323,6 +330,30 @@ fun LibraryScreen(
                         }
 
                         Spacer(modifier = Modifier.width(6.dp))
+
+                        IconButton(
+                            onClick = onOpenRssFeeds,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            BadgedBox(
+                                badge = {
+                                    if (rssUnreadCount > 0) {
+                                        Badge {
+                                            Text(if (rssUnreadCount > 99) "99+" else "$rssUnreadCount")
+                                        }
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.RssFeed,
+                                    contentDescription = "RSS Reader",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(2.dp))
 
                         IconButton(
                             onClick = onRefreshVault,

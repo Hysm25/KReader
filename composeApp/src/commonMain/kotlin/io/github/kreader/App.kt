@@ -26,6 +26,8 @@ import io.github.kreader.feature.reader.ReaderScreen
 import io.github.kreader.feature.reader.ReaderSettingsSheet
 import io.github.kreader.feature.reader.getReaderColorScheme
 import io.github.kreader.feature.reader.rememberReaderViewModel
+import io.github.kreader.feature.rss.RssFeedsScreen
+import io.github.kreader.feature.rss.rememberRssViewModel
 import kotlinx.coroutines.launch
 
 @Composable
@@ -33,11 +35,14 @@ fun App() {
     val bookRepository = rememberBookRepository()
     val metadataExtractor = rememberBookMetadataExtractor()
     val libraryViewModel = rememberLibraryViewModel(bookRepository, metadataExtractor)
+    val rssViewModel = rememberRssViewModel(bookRepository)
+    val rssUiState by rssViewModel.uiState.collectAsState()
     val persistedPreferences by bookRepository.observeReaderPreferences().collectAsState(ReaderPreferences())
     val incomingSource by ExternalBookOpener.incomingSource.collectAsState()
     val scope = rememberCoroutineScope()
 
     var selectedBook by remember { mutableStateOf<Book?>(null) }
+    var showRssReader by remember { mutableStateOf(false) }
 
     LaunchedEffect(incomingSource) {
         val src = incomingSource ?: return@LaunchedEffect
@@ -67,7 +72,28 @@ fun App() {
             color = MaterialTheme.colorScheme.background
         ) {
             val bookToRead = selectedBook
-            if (bookToRead == null) {
+            if (bookToRead == null && showRssReader) {
+                RssFeedsScreen(
+                    state = rssUiState,
+                    onBack = { showRssReader = false },
+                    onAddFeed = { url, onSuccess -> rssViewModel.addFeed(url, onSuccess) },
+                    onDeleteFeed = { feedId -> rssViewModel.deleteFeed(feedId) },
+                    onRefreshAll = { rssViewModel.refreshAllFeeds() },
+                    onRefreshFeed = { feedId -> rssViewModel.refreshFeed(feedId) },
+                    onSelectFeed = { feedId -> rssViewModel.selectFeed(feedId) },
+                    onFilterModeChange = { mode -> rssViewModel.setFilterMode(mode) },
+                    onSearchQueryChange = { query -> rssViewModel.setSearchQuery(query) },
+                    onOpenArticle = { articleId -> rssViewModel.openArticle(articleId) },
+                    onCloseArticle = { rssViewModel.closeArticle() },
+                    onToggleArticleRead = { articleId -> rssViewModel.toggleArticleRead(articleId) },
+                    onToggleArticleSaved = { articleId -> rssViewModel.toggleArticleSaved(articleId) },
+                    onMarkAllRead = { rssViewModel.markAllRead() },
+                    onFontSizeChange = { size -> rssViewModel.setReaderFontSize(size) },
+                    onImportOpml = { xml, onComplete -> rssViewModel.importOpml(xml, onComplete) },
+                    onExportOpml = { rssViewModel.exportOpml() },
+                    onClearMessages = { rssViewModel.clearMessages() }
+                )
+            } else if (bookToRead == null) {
                 val libraryUiState by libraryViewModel.uiState.collectAsState()
                 var showGlobalSettings by remember { mutableStateOf(false) }
                 val customThemes by bookRepository.observeCustomThemes().collectAsState(emptyList())
@@ -89,7 +115,9 @@ fun App() {
                     onSearchQueryChanged = { query -> libraryViewModel.onSearchQueryChanged(query) },
                     onFilterChanged = { filter -> libraryViewModel.onFilterChanged(filter) },
                     onSortOrderChanged = { sort -> libraryViewModel.onSortOrderChanged(sort) },
-                    onExportBookToMarkdown = { book -> bookRepository.exportBookToMarkdown(book.id) }
+                    onExportBookToMarkdown = { book -> bookRepository.exportBookToMarkdown(book.id) },
+                    rssUnreadCount = rssUiState.unreadCount,
+                    onOpenRssFeeds = { showRssReader = true }
                 )
 
                 ReaderSettingsSheet(

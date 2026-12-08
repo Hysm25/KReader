@@ -4,7 +4,7 @@
 Provides the library user interface, book discovery, Obsidian vault folder onboarding, metadata extraction, book cover caching, and sharing capabilities for KReader.
 
 ## Interface
-- `LibraryScreen`: Top-level Composable displaying the active vault books and comics, responsive single-line search query bar with ellipsis overflow protection, format filter chips (`All` / `Books` / `Comics`), compact action icons, sort menu, file import FAB, and vault selection button (`[LibraryScreen.kt:LibraryScreen]`).
+- `LibraryScreen`: Top-level Composable displaying the active vault books and comics, responsive single-line search query bar with ellipsis overflow protection, format filter chips (`All` / `Books` / `Comics`), RSS reader shortcut with unread badge (`rssUnreadCount`, `onOpenRssFeeds`), compact action icons, sort menu, file import FAB, and vault selection button (`[LibraryScreen.kt:LibraryScreen]`).
 - `LibraryViewModel`: Presentation state holder coordinating vault file observation, CBZ subdirectory series grouping (`CbzSeries`), custom `cover.*` resolution, background metadata parsing, format filtering, and book/series imports (`[LibraryViewModel.kt:LibraryViewModel]`).
 - `LibraryUiState`: Immutable state model representing standalone books, grouped CBZ series (`LibraryItem`), format filter (`BookFilter`), active series selection, search queries, and loading states (`[LibraryState.kt:LibraryUiState]`).
 - `BookGrid`: Multiplatform grid composable rendering standalone book/comic cards (`BookItemCard`) and grouped CBZ series cards (`SeriesItemCard`) with format/chapter badges, reading progress, context menus, and multi-selection mode (`[BookGrid.kt:BookGrid]`).

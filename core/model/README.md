@@ -22,6 +22,7 @@ Defines core domain entities, value objects, reading preference models, and loca
 - `ExternalBookOpener`: Reactive state holder for external EPUB open requests (`[ExternalBookOpener.kt:ExternalBookOpener]`).
 - `isRtlText`: Detection utility checking for Arabic, Persian, Urdu, and Hebrew character ranges (`[TextDirectionUtils.kt:isRtlText]`).
 - `isRtlLanguage`: Detection utility matching RTL language codes and names (`[TextDirectionUtils.kt:isRtlLanguage]`).
+- `RssFeed`, `RssArticle`, `RssFilterMode`: Serializable domain entities and filter enum for offline-first RSS/Atom subscriptions and cached articles (`[RssModels.kt:RssFeed]`).
 
 ## Invariants
 - `[BookFormat.kt:BookFormat.fromExtension]`: Extension lookup normalizes casing and strips leading periods before matching against supported extension lists.

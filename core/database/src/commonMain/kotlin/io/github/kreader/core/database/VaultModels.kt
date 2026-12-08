@@ -7,6 +7,8 @@ import io.github.kreader.core.model.CustomTheme
 import io.github.kreader.core.model.Highlight
 import io.github.kreader.core.model.Locator
 import io.github.kreader.core.model.ReaderPreferencesOverride
+import io.github.kreader.core.model.RssArticle
+import io.github.kreader.core.model.RssFeed
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -34,6 +36,16 @@ data class VaultAnnotations(
 @Serializable
 data class VaultThemes(
     val themes: List<CustomTheme> = emptyList()
+)
+
+@Serializable
+data class VaultRssFeeds(
+    val feeds: List<RssFeed> = emptyList()
+)
+
+@Serializable
+data class VaultRssArticles(
+    val articles: List<RssArticle> = emptyList()
 )
 
 data class VaultBookFile(

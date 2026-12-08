@@ -32,3 +32,4 @@ include(":engine:cbz-adapter")
 // Features
 include(":feature:library")
 include(":feature:reader")
+include(":feature:rss")

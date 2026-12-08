@@ -43,9 +43,12 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RssFeed
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -113,6 +116,8 @@ fun DesktopLibraryLayout(
     onFilterChanged: (BookFilter) -> Unit = {},
     onSortOrderChanged: (BookSortOrder) -> Unit = {},
     onExportBookToMarkdown: (suspend (Book) -> String?)? = null,
+    rssUnreadCount: Int = 0,
+    onOpenRssFeeds: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
@@ -158,7 +163,9 @@ fun DesktopLibraryLayout(
                 onImportBook = filePickerLauncher,
                 onChangeVault = folderPickerLauncher,
                 onRefreshVault = onRefreshVault,
-                onOpenSettings = onOpenGlobalSettings
+                onOpenSettings = onOpenGlobalSettings,
+                rssUnreadCount = rssUnreadCount,
+                onOpenRssFeeds = onOpenRssFeeds
             )
         }
     ) { innerPadding ->
@@ -386,7 +393,9 @@ private fun DesktopLibraryHeader(
     onImportBook: () -> Unit,
     onChangeVault: () -> Unit,
     onRefreshVault: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    rssUnreadCount: Int = 0,
+    onOpenRssFeeds: () -> Unit = {}
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -589,6 +598,29 @@ private fun DesktopLibraryHeader(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Import", style = MaterialTheme.typography.labelLarge)
+                }
+
+                // RSS Feeds
+                IconButton(
+                    onClick = onOpenRssFeeds,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    BadgedBox(
+                        badge = {
+                            if (rssUnreadCount > 0) {
+                                Badge {
+                                    Text(if (rssUnreadCount > 99) "99+" else "$rssUnreadCount")
+                                }
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.RssFeed,
+                            contentDescription = "RSS Reader",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
 
                 // Change Vault Folder

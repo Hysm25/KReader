@@ -33,6 +33,7 @@ kotlin {
             implementation(project(":engine:cbz-adapter"))
             implementation(project(":feature:library"))
             implementation(project(":feature:reader"))
+            implementation(project(":feature:rss"))
 
             implementation(compose.runtime)
             implementation(compose.foundation)

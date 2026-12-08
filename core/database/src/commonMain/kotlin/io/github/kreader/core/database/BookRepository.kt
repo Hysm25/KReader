@@ -10,6 +10,8 @@ import io.github.kreader.core.model.Locator
 import io.github.kreader.core.model.ReaderPreferences
 import io.github.kreader.core.model.ReaderPreferencesOverride
 import io.github.kreader.core.model.ReaderTypographyOverride
+import io.github.kreader.core.model.RssArticle
+import io.github.kreader.core.model.RssFeed
 import io.github.kreader.core.model.cbzSeriesWorkspaceKey
 import io.github.kreader.core.model.mergeWith
 import kotlinx.coroutines.CoroutineDispatcher
@@ -79,6 +81,15 @@ interface BookRepository {
     suspend fun saveCustomTheme(theme: CustomTheme)
     suspend fun deleteCustomTheme(themeId: String)
     suspend fun exportBookToMarkdown(bookId: String): String?
+
+    fun observeRssFeeds(): Flow<List<RssFeed>>
+    fun observeRssArticles(): Flow<List<RssArticle>>
+    suspend fun upsertRssFeed(feed: RssFeed)
+    suspend fun deleteRssFeed(feedId: String)
+    suspend fun mergeRssArticles(feedId: String, articles: List<RssArticle>)
+    suspend fun markRssArticleRead(articleId: String, isRead: Boolean)
+    suspend fun markAllRssArticlesRead(feedId: String? = null)
+    suspend fun toggleRssArticleSaved(articleId: String)
 }
 
 class JsonVaultBookRepository(
@@ -106,9 +117,12 @@ class JsonVaultBookRepository(
     private val _workspace = MutableStateFlow(VaultWorkspace())
     private val _annotations = MutableStateFlow(VaultAnnotations())
     private val _customThemes = MutableStateFlow<List<CustomTheme>>(emptyList())
+    private val _rssFeeds = MutableStateFlow<List<RssFeed>>(emptyList())
+    private val _rssArticles = MutableStateFlow<List<RssArticle>>(emptyList())
     private val workspaceMutex = Mutex()
     private val annotationsMutex = Mutex()
     private val prefsMutex = Mutex()
+    private val rssMutex = Mutex()
     private var saveWorkspaceJob: Job? = null
 
     private fun scheduleSaveWorkspace() {
@@ -161,6 +175,8 @@ class JsonVaultBookRepository(
         _workspace.value = VaultWorkspace()
         _annotations.value = VaultAnnotations()
         _customThemes.value = emptyList()
+        _rssFeeds.value = emptyList()
+        _rssArticles.value = emptyList()
     }
 
     private suspend fun loadVaultState() = withContext(ioDispatcher) {
@@ -205,6 +221,25 @@ class JsonVaultBookRepository(
             emptyList()
         }
         _customThemes.value = loadedThemes
+
+        // 1d. Load rss_feeds.json & rss_articles.json
+        rssMutex.withLock {
+            val feedsJson = vaultStorage.readConfig(RSS_FEEDS_FILE)
+            val loadedFeeds = if (!feedsJson.isNullOrBlank()) {
+                runCatching { json.decodeFromString<VaultRssFeeds>(feedsJson).feeds }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            _rssFeeds.value = loadedFeeds
+
+            val articlesJson = vaultStorage.readConfig(RSS_ARTICLES_FILE)
+            val loadedArticles = if (!articlesJson.isNullOrBlank()) {
+                runCatching { json.decodeFromString<VaultRssArticles>(articlesJson).articles }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            _rssArticles.value = loadedArticles
+        }
 
         // 2. Load workspace.json (preserve pending in-memory edits if a debounced save is in flight)
         workspaceMutex.withLock {
@@ -823,10 +858,127 @@ class JsonVaultBookRepository(
         vaultStorage.writeConfig(THEMES_FILE, json.encodeToString(current))
     }
 
+    override fun observeRssFeeds(): Flow<List<RssFeed>> = _rssFeeds.asStateFlow()
+
+    override fun observeRssArticles(): Flow<List<RssArticle>> = _rssArticles.asStateFlow()
+
+    override suspend fun upsertRssFeed(feed: RssFeed): Unit = withContext(ioDispatcher) {
+        val snapshot = rssMutex.withLock {
+            val current = _rssFeeds.value.toMutableList()
+            val index = current.indexOfFirst { it.id == feed.id || it.url.equals(feed.url, ignoreCase = true) }
+            if (index >= 0) {
+                current[index] = feed
+            } else {
+                current.add(feed)
+            }
+            _rssFeeds.value = current
+            VaultRssFeeds(current)
+        }
+        vaultStorage.writeConfig(RSS_FEEDS_FILE, json.encodeToString(snapshot))
+    }
+
+    override suspend fun deleteRssFeed(feedId: String): Unit = withContext(ioDispatcher) {
+        val (feedsSnapshot, articlesSnapshot) = rssMutex.withLock {
+            val updatedFeeds = _rssFeeds.value.filterNot { it.id == feedId }
+            val updatedArticles = _rssArticles.value.filterNot { it.feedId == feedId }
+            _rssFeeds.value = updatedFeeds
+            _rssArticles.value = updatedArticles
+            VaultRssFeeds(updatedFeeds) to VaultRssArticles(updatedArticles)
+        }
+        vaultStorage.writeConfig(RSS_FEEDS_FILE, json.encodeToString(feedsSnapshot))
+        vaultStorage.writeConfig(RSS_ARTICLES_FILE, json.encodeToString(articlesSnapshot))
+    }
+
+    override suspend fun mergeRssArticles(feedId: String, articles: List<RssArticle>): Unit = withContext(ioDispatcher) {
+        val snapshot = rssMutex.withLock {
+            val existingById = _rssArticles.value.associateBy { it.id }
+            val mergedIncoming = articles.map { incoming ->
+                val existing = existingById[incoming.id]
+                if (existing != null) {
+                    incoming.copy(
+                        isRead = existing.isRead,
+                        isSaved = existing.isSaved
+                    )
+                } else {
+                    incoming
+                }
+            }
+            val incomingIds = mergedIncoming.map { it.id }.toSet()
+            val retainedOther = _rssArticles.value.filterNot { it.id in incomingIds }
+            // Keep all saved articles + up to 500 most recent articles per vault to keep storage bounded
+            val combined = (mergedIncoming + retainedOther)
+                .sortedByDescending { maxOf(it.publishedTimestamp, it.fetchedTimestamp) }
+            val saved = combined.filter { it.isSaved }
+            val unsaved = combined.filterNot { it.isSaved }.take(500)
+            val finalArticles = (saved + unsaved)
+                .distinctBy { it.id }
+                .sortedByDescending { maxOf(it.publishedTimestamp, it.fetchedTimestamp) }
+            _rssArticles.value = finalArticles
+            VaultRssArticles(finalArticles)
+        }
+        vaultStorage.writeConfig(RSS_ARTICLES_FILE, json.encodeToString(snapshot))
+    }
+
+    override suspend fun markRssArticleRead(articleId: String, isRead: Boolean): Unit = withContext(ioDispatcher) {
+        val snapshot = rssMutex.withLock {
+            var changed = false
+            val updated = _rssArticles.value.map { article ->
+                if (article.id == articleId && article.isRead != isRead) {
+                    changed = true
+                    article.copy(isRead = isRead)
+                } else {
+                    article
+                }
+            }
+            if (!changed) return@withLock null
+            _rssArticles.value = updated
+            VaultRssArticles(updated)
+        } ?: return@withContext
+        vaultStorage.writeConfig(RSS_ARTICLES_FILE, json.encodeToString(snapshot))
+    }
+
+    override suspend fun markAllRssArticlesRead(feedId: String?): Unit = withContext(ioDispatcher) {
+        val snapshot = rssMutex.withLock {
+            var changed = false
+            val updated = _rssArticles.value.map { article ->
+                if ((feedId == null || article.feedId == feedId) && !article.isRead) {
+                    changed = true
+                    article.copy(isRead = true)
+                } else {
+                    article
+                }
+            }
+            if (!changed) return@withLock null
+            _rssArticles.value = updated
+            VaultRssArticles(updated)
+        } ?: return@withContext
+        vaultStorage.writeConfig(RSS_ARTICLES_FILE, json.encodeToString(snapshot))
+    }
+
+    override suspend fun toggleRssArticleSaved(articleId: String): Unit = withContext(ioDispatcher) {
+        val snapshot = rssMutex.withLock {
+            var changed = false
+            val updated = _rssArticles.value.map { article ->
+                if (article.id == articleId) {
+                    changed = true
+                    article.copy(isSaved = !article.isSaved)
+                } else {
+                    article
+                }
+            }
+            if (!changed) return@withLock null
+            _rssArticles.value = updated
+            VaultRssArticles(updated)
+        } ?: return@withContext
+        vaultStorage.writeConfig(RSS_ARTICLES_FILE, json.encodeToString(snapshot))
+    }
+
     companion object {
         const val APPEARANCE_FILE = "appearance.json"
         const val WORKSPACE_FILE = "workspace.json"
         const val ANNOTATIONS_FILE = "annotations.json"
         const val THEMES_FILE = "themes.json"
+        const val RSS_FEEDS_FILE = "rss_feeds.json"
+        const val RSS_ARTICLES_FILE = "rss_articles.json"
     }
 }

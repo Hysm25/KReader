@@ -24,7 +24,8 @@ KReader/
 │   └── cbz-adapter/            # Native ZipFile CBZ archive engine, ComicInfo.xml parser, LRU bitmap preloader
 └── feature/
     ├── library/                # Library screen, vault onboarding, book grid, metadata extraction
-    └── reader/                 # Reader screen, ReaderViewModel, navigator hosts (Android Readium & Desktop AST)
+    ├── reader/                 # Reader screen, ReaderViewModel, navigator hosts (Android Readium & Desktop AST)
+    └── rss/                    # Offline-first RSS/Atom feed reader, OPML import/export, RTL/LTR article reader
 ```
 
 ---
@@ -49,7 +50,7 @@ KReader/
 
 ## Global Side Effects
 
-- **`[Vault Directory Mutation]`**: Scans, creates, and writes configuration files (`workspace.json`, `appearance.json`, `annotations.json`, `themes.json`), cover images (`.kreader/covers/`), custom fonts (`.kreader/fonts/`), and exported notes (`<Book_Title>.md`) inside the user's selected vault directory.
+- **`[Vault Directory Mutation]`**: Scans, creates, and writes configuration files (`workspace.json`, `appearance.json`, `annotations.json`, `themes.json`, `rss_feeds.json`, `rss_articles.json`), cover images (`.kreader/covers/`), custom fonts (`.kreader/fonts/`), and exported notes (`<Book_Title>.md`) inside the user's selected vault directory.
 - **`[Desktop Launcher Pre-flight Diagnostics]`**: The `/usr/bin/kreader` launcher checks for non-headless Java 21+ environments and graphical drivers, directing failure logs to `~/.local/share/kreader/logs/startup.log`.
 
 ---
